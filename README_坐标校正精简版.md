@@ -1,4 +1,4 @@
-# Offner 1.5.0 · 通用逐像素追迹
+# Offner 1.5.1 · 通用逐像素追迹
 
 在 MATLAB 中进入 offner_project 目录，关闭旧程序窗口，运行：
 
@@ -22,7 +22,15 @@
 
 在 OpticStudio 中可用 Programming → Edit/Run 运行宏，详见 [OpticStudio 手册](https://ansyshelp.ansys.com/public/views/secured/zemax/v26103/en/opticstudio_user_guide/OpticStudio_Help/topics/Edit_Run.html)。
 
+## 查看校正图与二维偏移
+
+校正图默认按 Zemax 主镜局部坐标显示。模型的 RET 到主镜映射可能改变 X/Y 的方向。为逐点比对，可在「追迹任务 → 校正图方向」选择「与相机同向」。该选项只旋转或翻转校正图的显示坐标。点选查询、CSV 和其他导出仍使用实际主镜坐标。
+
+二维偏移图在主镜平面等间距分格，每格取一个真实样点显示箭头。同一份结果换行排序后，显示的空间取样保持一致。原样点结果和导出不受图上抽样影响。
+
 ## 验证
 
 MATLAB 已使用实测干涉图生成 200 点预览和全部 456,872 条请求。OpticStudio 命令行实际运行了 200 点预览，198 点命中，2 点未命中。真实预览结果已导回 MATLAB，DAT 和标准 ZYGO XYZ 回读通过。另用解析光路检查了口径限制、非线性、旋转、中心遮挡和不可达点。普通 MATLAB 会话可运行 runIntegratedPixelGuiValidation 验收主界面。
+
+1.5.1 用现场任务的 450,147 条请求复核显示。其中 447,695 个点命中，更新后的偏移图均匀选出 574 个真实样点。通过了显示变换正反检验和数据原值检查，普通 MATLAB GUI 交互待现场复验。
 

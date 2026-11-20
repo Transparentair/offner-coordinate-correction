@@ -15,6 +15,7 @@ classdef WavefrontDistortionPanel < handle
         Info
         Query
         Markers={}
+        MirrorView=eye(2)
     end
     methods
         function obj=WavefrontDistortionPanel(parent,getter)
@@ -111,7 +112,8 @@ classdef WavefrontDistortionPanel < handle
             a=plot(obj.AxOriginal,point.Camera_px(1),point.Camera_px(2),'rx','MarkerSize',10,'LineWidth',2);
             hold(obj.AxOriginal,'off');
             hold(obj.AxCorrected,'on');
-            b=plot(obj.AxCorrected,point.Mirror_mm(1),point.Mirror_mm(2),'rx','MarkerSize',10,'LineWidth',2);
+            viewPoint=point.Mirror_mm*obj.MirrorView;
+            b=plot(obj.AxCorrected,viewPoint(1),viewPoint(2),'rx','MarkerSize',10,'LineWidth',2);
             hold(obj.AxCorrected,'off');
             a.PickableParts='none';b.PickableParts='none';
             obj.Markers={a,b};
@@ -125,16 +127,20 @@ classdef WavefrontDistortionPanel < handle
     methods (Access=private)
         function buildTaskTab(obj,tabs)
             tab=uitab(tabs,'Title','追迹任务','Tag','OffnerPixelTraceTab');
-            g=obj.controlGrid(tab,4);
-            g.RowHeight={30,30,30,70};
+            g=obj.controlGrid(tab,5);
+            g.RowHeight={30,30,30,30,70};
             obj.place(uilabel(g,'Text','请求范围'),1,1);
             obj.C.Scope=uidropdown(g,'Items',{'全部有效像素','200 点预览'},'Tag','OffnerTraceScope');
             obj.place(obj.C.Scope,1,2);
             obj.C.Step=obj.number(g,2,'输出间距 mm','TraceOutputStep',1,[eps Inf],@() obj.updateStep());
-            obj.button(g,3,[1 2],'显示本版 ZPL 宏位置','OffnerTraceMacro',@() obj.showMacro());
+            obj.place(uilabel(g,'Text','校正图方向'),3,1);
+            obj.C.View=uidropdown(g,'Items',{'主镜原坐标','与相机同向'}, ...
+                'Tag','OffnerTraceView','ValueChangedFcn',@(~,~) obj.safe(@() obj.changeView()));
+            obj.place(obj.C.View,3,2);
+            obj.button(g,4,[1 2],'显示本版 ZPL 宏位置','OffnerTraceMacro',@() obj.showMacro());
             note=uilabel(g,'WordWrap','on', ...
                 'Text','相机归一化位置对应 RET 归一化位置，忽略干涉仪内部畸变。DAT 和标准 XYZ 按输出间距落格。');
-            obj.place(note,4,[1 2]);
+            obj.place(note,5,[1 2]);
         end
 
         function buildCalibrationTab(obj,tabs)
@@ -201,10 +207,7 @@ classdef WavefrontDistortionPanel < handle
 
         function renderResult(obj)
             result=obj.Corrected;
-            ids=find(result.Mask);
-            points=scatter(obj.AxCorrected,result.X_mm(ids),result.Y_mm(ids),6,result.Values_nm(ids),'filled');
-            points.ButtonDownFcn=@(~,e) obj.pick(e,'mirror');
-            obj.labelMap(obj.AxCorrected,'校正后原始样点（nm）','主镜 X / mm','主镜 Y / mm','normal');
+            obj.renderCorrectedView();
             t=result.Diagnostics.RadialTable;
             hold(obj.AxRadial,'on');
             for k=1:4
@@ -216,11 +219,10 @@ classdef WavefrontDistortionPanel < handle
             xlabel(obj.AxRadial,'近轴理论半径 / mm');ylabel(obj.AxRadial,'实际半径 − 理论半径 / mm');
             legend(obj.AxRadial,{'+Px','+Py','-Px','-Py'},'Location','best');
             p=result.Diagnostics.PixelTable;
-            ids=find(p.TraceValid==1);
-            ids=ids(1:max(1,ceil(numel(ids)/600)):end);
+            ids=wfSelectSpatialTraceSamples(p.TheoryX_mm,p.TheoryY_mm);
             quiver(obj.AxOffset,p.TheoryX_mm(ids),p.TheoryY_mm(ids),p.DeltaX_mm(ids),p.DeltaY_mm(ids),0);
             axis(obj.AxOffset,'equal');grid(obj.AxOffset,'on');
-            title(obj.AxOffset,'相对近轴的二维偏移');
+            title(obj.AxOffset,'相对近轴的二维偏移（按位置均匀抽样）');
             xlabel(obj.AxOffset,'主镜 X / mm');ylabel(obj.AxOffset,'主镜 Y / mm');
             r=result.MappingReport;
             scope='全量';if r.IsSubset,scope='预览';end
@@ -230,8 +232,44 @@ classdef WavefrontDistortionPanel < handle
             obj.Query.Value={'点击原始图或校正图，查看已追迹样点的坐标和高度。'};
         end
 
+        function renderCorrectedView(obj)
+            result=obj.Corrected;
+            transform=eye(2);
+            cameraAligned=strcmp(obj.C.View.Value,'与相机同向');
+            if cameraAligned
+                transform=wfPixelTraceViewTransform(result);
+            end
+            obj.clearMarkers();
+            obj.MirrorView=transform;
+            cla(obj.AxCorrected);
+            ids=result.Mask;
+            viewXY=[result.X_mm(ids),result.Y_mm(ids)]*transform;
+            points=scatter(obj.AxCorrected,viewXY(:,1),viewXY(:,2),6,result.Values_nm(ids),'filled');
+            points.ButtonDownFcn=@(~,e) obj.pick(e,'mirror');
+            if cameraAligned
+                obj.labelMap(obj.AxCorrected,'校正后样点（相机同向视图，nm）', ...
+                    '显示 X / mm','显示 Y / mm','normal');
+            else
+                obj.labelMap(obj.AxCorrected,'校正后原始样点（nm）', ...
+                    '主镜 X / mm','主镜 Y / mm','normal');
+            end
+        end
+
+        function changeView(obj)
+            if isempty(obj.Corrected),return;end
+            try
+                obj.renderCorrectedView();
+            catch errorInfo
+                obj.C.View.Value='主镜原坐标';
+                rethrow(errorInfo);
+            end
+            obj.Query.Value={'点击样点可查看实际主镜 X、Y。相机同向只改变校正图显示。'};
+        end
+
         function clearResult(obj)
             obj.Corrected=[];
+            obj.MirrorView=eye(2);
+            obj.C.View.Value='主镜原坐标';
             obj.clearMarkers();
             cla(obj.AxCorrected);colorbar(obj.AxCorrected,'off');title(obj.AxCorrected,'校正后样点');
             cla(obj.AxRadial);legend(obj.AxRadial,'off');title(obj.AxRadial,'四方向径向偏移');
@@ -254,6 +292,7 @@ classdef WavefrontDistortionPanel < handle
             hasResult=~isempty(obj.Corrected);
             obj.C.Format.Enable=obj.onOff(hasResult);
             obj.C.Export.Enable=obj.onOff(hasResult);
+            obj.C.View.Enable=obj.onOff(hasResult);
         end
 
         function optionsChanged(obj)
@@ -335,7 +374,9 @@ classdef WavefrontDistortionPanel < handle
 
         function pick(obj,event,plane)
             if isempty(obj.Corrected),return;end
-            obj.safe(@() obj.queryDefect(event.IntersectionPoint(1),event.IntersectionPoint(2),plane));
+            xy=reshape(event.IntersectionPoint(1:2),1,2);
+            if strcmp(plane,'mirror'),xy=xy*obj.MirrorView.';end
+            obj.safe(@() obj.queryDefect(xy(1),xy(2),plane));
         end
 
         function safe(obj,callback)
