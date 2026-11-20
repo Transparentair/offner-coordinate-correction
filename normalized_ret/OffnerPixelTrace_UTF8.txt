@@ -1,0 +1,537 @@
+! 逐像素追迹 1.5：以当前 Zemax 模型的 RET 瞳范围解释相机归一化坐标。
+! 不修改或保存模型；无最终坐标插值、无高度换算。
+! 输入由 MATLAB 生成，每行含原像素身份、归一化位置；RET 毫米目标和发射初值由本宏计算。
+! 归一化接收像素不是发射光瞳；下面用数值瞄准求对应的发射坐标。
+in$ = ""
+BROWSE "选择 MATLAB 生成的 pixel_requests.txt", in$, 0, ".txt"
+IF (SLEN(in$) == 0)
+    END
+ENDIF
+IF (SLEN(in$) > 290)
+    PRINT "请求文件路径过长。"
+    END
+ENDIF
+out$ = in$ + ".results.csv"
+meta$ = out$ + ".meta.txt"
+reference$ = out$ + ".reference.csv"
+pupil$ = out$ + ".pupil.csv"
+found$ = ""
+FINDFILE found$, out$
+IF (SLEN(found$) > 0)
+    PRINT "结果已存在，禁止覆盖。"
+    END
+ENDIF
+FINDFILE found$, meta$
+IF (SLEN(found$) > 0)
+    PRINT "来源说明已存在，禁止覆盖。"
+    END
+ENDIF
+FINDFILE found$, reference$
+IF (SLEN(found$) > 0)
+    PRINT "近轴参考文件已存在，禁止覆盖。"
+    END
+ENDIF
+FINDFILE found$, pupil$
+IF (SLEN(found$) > 0)
+    PRINT "RET 瞳范围文件已存在，禁止覆盖。"
+    END
+ENDIF
+OPEN in$
+READ schema, jobid, count, sut, ret, wave, config, hx, hy, tol, maxit, dh, waveum, expectedstop, nearstep, cutrad, mcx, mcy, rotc, rots, flipx, flipy
+IF (schema != 3)
+    CLOSE
+    PRINT "请用 Offner 1.5 界面生成归一化请求 TXT。"
+    END
+ENDIF
+IF (count < 1)
+    CLOSE
+    END
+ENDIF
+IF (count != INTE(count))
+    CLOSE
+    END
+ENDIF
+IF ((sut < 1) | (sut != INTE(sut)) | (ret <= sut) | (ret > NSUR()) | (ret != INTE(ret)))
+    CLOSE
+    END
+ENDIF
+IF ((wave < 1) | (wave > NWAV()) | (wave != INTE(wave)) | (config != CONF()))
+    CLOSE
+    PRINT "波长序号或当前配置与请求不符。"
+    END
+ENDIF
+IF (ABSO(WAVL(wave)-waveum) > 0.0000000001)
+    CLOSE
+    PRINT "物理波长与请求不符。"
+    END
+ENDIF
+IF ((tol <= 0) | (maxit < 1) | (maxit > 100) | (maxit != INTE(maxit)) | (dh <= 0) | (dh >= 0.01))
+    CLOSE
+    END
+ENDIF
+IF ((ABSO(hx) > 1) | (ABSO(hy) > 1))
+    CLOSE
+    END
+ENDIF
+unitcode = UNIT()
+factor = 1
+IF (unitcode == 1)
+    factor = 10
+ENDIF
+IF (unitcode == 2)
+    factor = 25.4
+ENDIF
+IF (unitcode == 3)
+    factor = 1000
+ENDIF
+IF ((unitcode < 0) | (unitcode > 3))
+    CLOSE
+    END
+ENDIF
+! 只读系统定义，不自动改变光阑位置或孔径。
+GETSYSTEMDATA 1
+actualstop = VEC1(23)
+aiming = VEC1(19)
+epd = VEC1(11)*factor
+IF ((actualstop != expectedstop) | (nearstep <= 0) | (nearstep >= 0.01))
+    CLOSE
+    PRINT "当前光阑面号与请求不符，或近轴采样步长非法。"
+    END
+ENDIF
+IF ((cutrad < 0) | (ABSO(flipx) != 1) | (ABSO(flipy) != 1))
+    CLOSE
+    PRINT "请求中的主镜口径或翻转参数无效。"
+    END
+ENDIF
+! 采样当前光路的有效边缘。每个方位从发射瞳边缘向内找有效光线，
+! 找到后细分边界。指定主镜半径时，同时以实际主镜交点限制范围。
+! 先把 RET 交点转到按相机方向旋转的坐标轴，独立求两个轴的包围范围。
+naz = 360
+azfit = 0
+fallbackx = 0
+fallbacky = 0
+bminu = 1E99
+bmaxu = -1E99
+bminv = 1E99
+bmaxv = -1E99
+mrmax = 0
+FOR az, 0, 359, 1
+    theta = 2*ACOS(0)*2*az/naz
+    azx = COSI(theta)
+    azy = SINE(theta)
+    located = 0
+    radiallo = 0
+    radialhi = 1
+    FOR ri, 0, 32, 1
+        IF (located == 0)
+            rp = 1-ri/32
+            wx = rp*azx
+            wy = rp*azy
+            RAYTRACE hx, hy, wx, wy, wave
+            edgeok = 0
+            IF ((RAYE() == 0) & (RAYV() == 0))
+                emx = RAYX(sut)*factor-mcx
+                emy = RAYY(sut)*factor-mcy
+                rmir = SQRT(emx*emx+emy*emy)
+                IF ((cutrad == 0) | (rmir <= cutrad))
+                    edgeok = 1
+                ENDIF
+            ENDIF
+            IF (edgeok == 1)
+                located = 1
+                radiallo = rp
+                radialhi = rp+1/32
+                IF (radialhi > 1)
+                    radialhi = 1
+                ENDIF
+                lastu = RAYX(ret)*factor
+                lastv = RAYY(ret)*factor
+                lastmir = rmir
+            ENDIF
+        ENDIF
+    NEXT
+    IF (located == 1)
+        IF (radiallo < 1)
+            FOR refine, 1, 22, 1
+                rp = (radiallo+radialhi)/2
+                wx = rp*azx
+                wy = rp*azy
+                RAYTRACE hx, hy, wx, wy, wave
+                edgeok = 0
+                IF ((RAYE() == 0) & (RAYV() == 0))
+                    emx = RAYX(sut)*factor-mcx
+                    emy = RAYY(sut)*factor-mcy
+                    rmir = SQRT(emx*emx+emy*emy)
+                    IF ((cutrad == 0) | (rmir <= cutrad))
+                        edgeok = 1
+                    ENDIF
+                ENDIF
+                IF (edgeok == 1)
+                    radiallo = rp
+                    lastu = RAYX(ret)*factor
+                    lastv = RAYY(ret)*factor
+                    lastmir = rmir
+                ELSE
+                    radialhi = rp
+                ENDIF
+            NEXT
+        ENDIF
+        IF (radiallo > 0)
+            azfit = azfit+1
+            IF (azfit == 1)
+                fallbackx = radiallo*azx
+                fallbacky = radiallo*azy
+                testx = 0.98*fallbackx
+                testy = 0.98*fallbacky
+                RAYTRACE hx, hy, testx, testy, wave
+                IF ((RAYE() == 0) & (RAYV() == 0))
+                    fallbackx = testx
+                    fallbacky = testy
+                ENDIF
+            ENDIF
+            bucketu = rotc*lastu+rots*lastv
+            bucketv = -rots*lastu+rotc*lastv
+            IF (bucketu < bminu)
+                bminu = bucketu
+            ENDIF
+            IF (bucketu > bmaxu)
+                bmaxu = bucketu
+            ENDIF
+            IF (bucketv < bminv)
+                bminv = bucketv
+            ENDIF
+            IF (bucketv > bmaxv)
+                bmaxv = bucketv
+            ENDIF
+            IF (lastmir > mrmax)
+                mrmax = lastmir
+            ENDIF
+        ENDIF
+    ENDIF
+NEXT
+halfu = (bmaxu-bminu)/2
+halfv = (bmaxv-bminv)/2
+IF ((azfit < 4) | (halfu <= tol) | (halfv <= tol))
+    CLOSE
+    PRINT "当前模型未提供可用的二维 RET 瞳范围；检查参考面、口径与追迹状态。"
+    END
+ENDIF
+midu = (bmaxu+bminu)/2
+midv = (bmaxv+bminv)/2
+usedrad = cutrad
+IF (usedrad == 0)
+    ! 用主镜面半口径及已见交点范围给规则导出建立包围圆。
+    usedrad = SDIA(sut)*factor+SQRT(mcx*mcx+mcy*mcy)
+    IF (usedrad < mrmax)
+        usedrad = mrmax
+    ENDIF
+    usedrad = usedrad+(usedrad*0.000001)+tol
+ENDIF
+OUTPUT pupil$
+PRINT "JobID,u_min_mm,u_max_mm,v_min_mm,v_max_mm,mirror_radius_mm,angular_samples"
+FORMAT 24.15 EXP
+PRINT jobid,",",bminu,",",bmaxu,",",bminv,",",bmaxv,",",usedrad,",",azfit
+OUTPUT SCREEN
+CONVERTFILEFORMAT pupil$, 1
+
+model$ = $FILEPATH()
+title$ = $LENSNAME()
+date$ = $DATE()
+OUTPUT meta$
+PRINT "schema=OffnerPixelTrace-normalized-RET-3"
+PRINT "model_path=", model$
+PRINT "model_title=", title$
+PRINT "created=", date$
+PRINT "request_file=", in$
+PRINT "job_id=", jobid
+PRINT "request_count=", count
+PRINT "coordinate_unit=mm"
+PRINT "stop_surface=", actualstop
+PRINT "ray_aiming=", aiming
+PRINT "entrance_pupil_diameter_mm=", epd
+PRINT "near_axis_step=", nearstep
+PRINT "radius_policy=local XY radius; never silently double into diameter"
+PRINT "method=per-camera-pixel iterative RET targeting, no final coordinate interpolation"
+PRINT "registration=normalized camera pupil matched to current-model traced RET bounds"
+OUTPUT SCREEN
+! 九条近轴参考光线：中心、两组正负轴向差分；另追迹四个方位的半径扇形。
+OUTPUT reference$
+PRINT "JobID,SampleID,Kind,launch_px,launch_py,mirror_x_mm,mirror_y_mm,ret_x_mm,ret_y_mm,",
+PRINT "valid,ray_error,vignette_surface,stop_surface,mirror_surface,ret_surface,wavelength_index,configuration,wavelength_um,field_hx,field_hy"
+FORMAT 24.15 EXP
+seedok = 0
+seedx = 0
+seedy = 0
+a11 = 0
+a12 = 0
+a21 = 0
+a22 = 0
+FOR sample, 1, 413, 1
+    qx = 0
+    qy = 0
+    kind = 0
+    IF (sample == 2)
+        qx = nearstep
+    ENDIF
+    IF (sample == 3)
+        qx = -nearstep
+    ENDIF
+    IF (sample == 4)
+        qy = nearstep
+    ENDIF
+    IF (sample == 5)
+        qy = -nearstep
+    ENDIF
+    IF (sample == 6)
+        qx = nearstep/2
+    ENDIF
+    IF (sample == 7)
+        qx = -nearstep/2
+    ENDIF
+    IF (sample == 8)
+        qy = nearstep/2
+    ENDIF
+    IF (sample == 9)
+        qy = -nearstep/2
+    ENDIF
+    IF (sample > 9)
+        kind = 1
+        fan = INTE((sample-10)/101)
+        rho = (sample-10-fan*101)/100
+        IF (fan == 0)
+            qx = rho
+        ENDIF
+        IF (fan == 1)
+            qy = rho
+        ENDIF
+        IF (fan == 2)
+            qx = -rho
+        ENDIF
+        IF (fan == 3)
+            qy = -rho
+        ENDIF
+    ENDIF
+    RAYTRACE hx, hy, qx, qy, wave
+    pe = RAYE()
+    pv = RAYV()
+    pok = 0
+    pmx = 0
+    pmy = 0
+    pru = 0
+    prv = 0
+    IF ((pe == 0) & (pv == 0))
+        pok = 1
+        pmx = RAYX(sut)*factor
+        pmy = RAYY(sut)*factor
+        pru = RAYX(ret)*factor
+        prv = RAYY(ret)*factor
+    ENDIF
+    ! 局部线性逆仅用于选择逐点求解初值。
+    IF ((sample <= 5) & (pok == 1))
+        seedok = seedok+1
+        IF (sample == 1)
+            seedx = pru
+            seedy = prv
+        ENDIF
+        IF (sample == 2)
+            a11 = pru
+            a21 = prv
+        ENDIF
+        IF (sample == 3)
+            a11 = (a11-pru)/(2*nearstep)
+            a21 = (a21-prv)/(2*nearstep)
+        ENDIF
+        IF (sample == 4)
+            a12 = pru
+            a22 = prv
+        ENDIF
+        IF (sample == 5)
+            a12 = (a12-pru)/(2*nearstep)
+            a22 = (a22-prv)/(2*nearstep)
+        ENDIF
+    ENDIF
+    PRINT jobid,",",sample,",",kind,",",qx,",",qy,",",pmx,",",pmy,",",pru,",",prv,",",
+    PRINT pok,",",pe,",",pv,",",actualstop,",",sut,",",ret,",",wave,",",CONF(),",",WAVL(wave),",",hx,",",hy
+NEXT
+OUTPUT SCREEN
+CONVERTFILEFORMAT reference$, 1
+seeddet = a11*a22-a12*a21
+OUTPUT out$
+PRINT "JobID,RequestID,OriginalRow,OriginalColumn,target_u_mm,target_v_mm,ret_x_mm,ret_y_mm,",
+PRINT "mirror_x_mm,mirror_y_mm,launch_px,launch_py,valid,status,residual_mm,ray_error,vignette_surface,",
+PRINT "iterations,mirror_surface,ret_surface,wavelength_index,configuration,wavelength_um,stop_surface"
+FORMAT 24.15 EXP
+FOR item, 1, count, 1
+    IF (EOFF())
+        OUTPUT SCREEN
+        CLOSE
+        PRINT "输入提前结束；部分结果不可作为完整任务导入。"
+        END
+    ENDIF
+    READ requestid, rowid, colid, camx, camy, normx, normy
+    IF ((requestid != item) | (rowid < 1) | (colid < 1) | (ABSO(normx) > 1.000000000001) | (ABSO(normy) > 1.000000000001))
+        OUTPUT SCREEN
+        CLOSE
+        PRINT "请求行身份或归一化坐标无效。"
+        END
+    ENDIF
+    axisu = midu+normx*flipx*halfu
+    axisv = midv+normy*flipy*halfv
+    targetu = rotc*axisu-rots*axisv
+    targetv = rots*axisu+rotc*axisv
+    px = fallbackx
+    py = fallbacky
+    IF ((seedok == 5) & (ABSO(seeddet) > 0.000000000001))
+        seeddu = targetu-seedx
+        seeddv = targetv-seedy
+        px = (a22*seeddu-a12*seeddv)/seeddet
+        py = (-a21*seeddu+a11*seeddv)/seeddet
+        seedrad = SQRT(px*px+py*py)
+        IF (seedrad > 0.98)
+            px = 0.98*px/seedrad
+            py = 0.98*py/seedrad
+        ENDIF
+        ! 渐晕导致初值失败时，朝光瞳中心缩步再尝试。
+        seedusable = 0
+        FOR fallback, 1, 8, 1
+            IF (seedusable == 0)
+                RAYTRACE hx, hy, px, py, wave
+                IF ((RAYE() != 0) | (RAYV() != 0))
+                    px = px/2
+                    py = py/2
+                ELSE
+                    seedusable = 1
+                ENDIF
+            ENDIF
+        NEXT
+        IF (seedusable == 0)
+            px = fallbackx
+            py = fallbacky
+        ENDIF
+    ENDIF
+    stopped = 0
+    status = 4
+    iterations = 0
+    FOR iter, 1, maxit, 1
+        IF (stopped == 0)
+            iterations = iter
+            RAYTRACE hx, hy, px, py, wave
+            err = RAYE()
+            vig = RAYV()
+            IF ((err != 0) | (vig != 0))
+                status = 1
+                stopped = 1
+            ELSE
+                u = RAYX(ret)*factor
+                v = RAYY(ret)*factor
+                du = u-targetu
+                dv = v-targetv
+                residual = SQRT(du*du+dv*dv)
+                IF (residual <= tol)
+                    status = 0
+                    stopped = 1
+                ELSE
+                    ! 有限差分朝光瞳中心侧取，降低边缘越界概率。
+                    dx = dh
+                    dy = dh
+                    IF (px >= 0)
+                        dx = -dh
+                    ENDIF
+                    IF (py >= 0)
+                        dy = -dh
+                    ENDIF
+                    tx = px+dx
+                    RAYTRACE hx, hy, tx, py, wave
+                    ex = RAYE()
+                    vx = RAYV()
+                    j11 = 0
+                    j21 = 0
+                    IF ((ex == 0) & (vx == 0))
+                        j11 = (RAYX(ret)*factor-u)/dx
+                        j21 = (RAYY(ret)*factor-v)/dx
+                    ENDIF
+                    ty = py+dy
+                    RAYTRACE hx, hy, px, ty, wave
+                    ey = RAYE()
+                    vy = RAYV()
+                    j12 = 0
+                    j22 = 0
+                    IF ((ey == 0) & (vy == 0))
+                        j12 = (RAYX(ret)*factor-u)/dy
+                        j22 = (RAYY(ret)*factor-v)/dy
+                    ENDIF
+                    detj = j11*j22-j12*j21
+                    IF ((ex != 0) | (vx != 0) | (ey != 0) | (vy != 0) | (ABSO(detj) < 0.000000000001))
+                        status = 2
+                        stopped = 1
+                    ELSE
+                        stepx = (j22*du-j12*dv)/detj
+                        stepy = (-j21*du+j11*dv)/detj
+                        accepted = 0
+                        damping = 1
+                        ! 回溯保证残差下降；无效光线不参与求交点。
+                        FOR trial, 1, 12, 1
+                            IF (accepted == 0)
+                                cx = px-damping*stepx
+                                cy = py-damping*stepy
+                                IF ((cx*cx+cy*cy) <= 1)
+                                    RAYTRACE hx, hy, cx, cy, wave
+                                    ce = RAYE()
+                                    cv = RAYV()
+                                    IF ((ce == 0) & (cv == 0))
+                                        cu = RAYX(ret)*factor-targetu
+                                        cw = RAYY(ret)*factor-targetv
+                                        candidate = SQRT(cu*cu+cw*cw)
+                                        IF (candidate < residual)
+                                            px = cx
+                                            py = cy
+                                            accepted = 1
+                                        ENDIF
+                                    ENDIF
+                                ENDIF
+                                damping = damping/2
+                            ENDIF
+                        NEXT
+                        IF (accepted == 0)
+                            status = 3
+                            stopped = 1
+                        ENDIF
+                    ENDIF
+                ENDIF
+            ENDIF
+        ENDIF
+    NEXT
+    ! 重新追迹最终发射位置，防止误用差分或试探光线缓存的主镜交点。
+    RAYTRACE hx, hy, px, py, wave
+    err = RAYE()
+    vig = RAYV()
+    ok = 0
+    ru = 0
+    rv = 0
+    mx = 0
+    my = 0
+    residual = 1E99
+    IF ((err == 0) & (vig == 0))
+        ru = RAYX(ret)*factor
+        rv = RAYY(ret)*factor
+        du = ru-targetu
+        dv = rv-targetv
+        residual = SQRT(du*du+dv*dv)
+        IF (residual <= tol)
+            mx = RAYX(sut)*factor
+            my = RAYY(sut)*factor
+            ok = 1
+            status = 0
+        ENDIF
+    ENDIF
+    PRINT jobid,",",requestid,",",rowid,",",colid,",",targetu,",",targetv,",",ru,",",rv,",",
+    PRINT mx,",",my,",",px,",",py,",",ok,",",status,",",residual,",",err,",",vig,",",
+    PRINT iterations,",",sut,",",ret,",",wave,",",CONF(),",",WAVL(wave),",",actualstop
+NEXT
+CLOSE
+OUTPUT SCREEN
+CONVERTFILEFORMAT out$, 1
+PRINT "逐像素直接追迹完成：", out$
+PRINT "失败行仍保留；请在 MATLAB 中审查收敛率与主镜口径筛选。"
+END
+

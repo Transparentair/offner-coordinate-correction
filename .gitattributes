@@ -1,0 +1,6 @@
+* text=auto
+*.m text
+*.md text
+*.py text
+*.ZPL binary
+*.zpl binary
