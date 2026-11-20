@@ -137,7 +137,7 @@ classdef WavefrontDistortionPanel < handle
             obj.C.View=uidropdown(g,'Items',{'主镜原坐标','与相机同向'}, ...
                 'Tag','OffnerTraceView','ValueChangedFcn',@(~,~) obj.safe(@() obj.changeView()));
             obj.place(obj.C.View,3,2);
-            obj.button(g,4,[1 2],'显示本版 ZPL 宏位置','OffnerTraceMacro',@() obj.showMacro());
+            obj.button(g,4,[1 2],'ZPL 宏位置…','OffnerTraceMacro',@() obj.chooseMacroLocation());
             note=uilabel(g,'WordWrap','on', ...
                 'Text','相机归一化位置对应 RET 归一化位置，忽略干涉仪内部畸变。DAT 和标准 XYZ 按输出间距落格。');
             obj.place(note,5,[1 2]);
@@ -329,9 +329,46 @@ classdef WavefrontDistortionPanel < handle
             obj.importPixelTrace(sessionFile,resultFile);
         end
 
-        function showMacro(obj)
-            path=fullfile(fileparts(mfilename('fullpath')),'normalized_ret','OffnerPixelTrace.ZPL');
-            uialert(ancestor(obj.Parent,'figure'),path,'在 OpticStudio 运行此宏','Icon','info');
+        function chooseMacroLocation(obj)
+            fig=ancestor(obj.Parent,'figure');
+            root=fileparts(mfilename('fullpath'));
+            group='OffnerPixelTrace';
+            key='NormalizedRETMacroPath';
+            preferred=getpref(group,key,'');
+            [file,valid]=wfResolveTraceMacro(root,preferred);
+            if valid
+                choice=uiconfirm(fig,file,'当前 ZPL 宏位置', ...
+                    'Options',{'打开所在文件夹','更换位置','关闭'}, ...
+                    'DefaultOption','打开所在文件夹','CancelOption','关闭','Icon','info');
+                switch choice
+                    case '打开所在文件夹'
+                        winopen(fileparts(file));
+                        return
+                    case '关闭'
+                        return
+                end
+            else
+                message=sprintf('此位置没有可用的本版宏。请重新选择。%s%s',newline,file);
+                choice=uiconfirm(fig,message,'ZPL 宏位置需要更新', ...
+                    'Options',{'重新选择','关闭'},'DefaultOption','重新选择','CancelOption','关闭');
+                if strcmp(choice,'关闭'),return;end
+            end
+            start=fileparts(file);
+            if ~isfolder(start),start=fullfile(root,'normalized_ret');end
+            if ~isfolder(start),start=root;end
+            [name,folder]=uigetfile('*.zpl','选择本版 OffnerPixelTrace.ZPL',start);
+            if isequal(name,0),return;end
+            [file,valid]=wfResolveTraceMacro(root,fullfile(folder,name));
+            if ~valid
+                error('Offner:MacroProtocol','该 ZPL 与本版归一化 RET 请求不匹配。请选择同版宏。');
+            end
+            bundled=wfResolveTraceMacro(root);
+            if strcmpi(file,bundled)
+                setpref(group,key,'');
+            else
+                setpref(group,key,file);
+            end
+            obj.Info.Value={'已保存 ZPL 宏位置。';file};
         end
 
         function chooseExport(obj)

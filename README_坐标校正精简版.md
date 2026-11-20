@@ -1,4 +1,4 @@
-# Offner 1.5.1 · 通用逐像素追迹
+# Offner 1.5.2 · 通用逐像素追迹
 
 在 MATLAB 中进入 offner_project 目录，关闭旧程序窗口，运行：
 
@@ -9,6 +9,8 @@
 3. 点击「生成追迹请求 TXT」。默认给每个原文件有效且高度有限的像素写一行。选择「200 点预览」时使用相同归一化范围。
 4. 在 OpticStudio 打开你要追迹的模型，运行本包 normalized_ret/OffnerPixelTrace.ZPL 并选择 pixel_requests.txt。
 5. 点「导入 Zemax 结果」，选择任务目录下的 pixel_requests.txt.results.csv。结果、.pupil.csv、.reference.csv 及请求会话 MAT 放在一起。完整导出含每像素的原行列、RET 目标、实际主镜 XY、失败状态、原高度与诊断。标准 DAT/ZYGO XYZ 按指定间距落格。
+
+在「追迹任务 → ZPL 宏位置…」可查看实际路径、打开宏所在文件夹或更换位置。默认宏路径相对于程序目录，整个程序包移动后自动跟随。另存到 Zemax 宏目录时，在界面选择一次对应的 ZPL 即可记住位置。已选文件移动或删除后，按钮会提示重新选择。选择随包宏可恢复自动定位。
 
 ## 模型与像素如何对应
 
