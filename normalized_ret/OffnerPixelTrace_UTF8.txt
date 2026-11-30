@@ -1,9 +1,9 @@
-! 逐像素追迹 1.5：以当前 Zemax 模型的 RET 瞳范围解释相机归一化坐标。
+! Offner: schema 3 = iterative RET targeting; schema 4 = forward pupil grid.
 ! 不修改或保存模型；无最终坐标插值、无高度换算。
 ! 输入由 MATLAB 生成，每行含原像素身份、归一化位置；RET 毫米目标和发射初值由本宏计算。
 ! 归一化接收像素不是发射光瞳；下面用数值瞄准求对应的发射坐标。
 in$ = ""
-BROWSE "选择 MATLAB 生成的 pixel_requests.txt", in$, 0, ".txt"
+BROWSE "选择 MATLAB 生成的追迹请求 TXT", in$, 0, ".txt"
 IF (SLEN(in$) == 0)
     END
 ENDIF
@@ -38,9 +38,9 @@ IF (SLEN(found$) > 0)
 ENDIF
 OPEN in$
 READ schema, jobid, count, sut, ret, wave, config, hx, hy, tol, maxit, dh, waveum, expectedstop, nearstep, cutrad, mcx, mcy, rotc, rots, flipx, flipy
-IF (schema != 3)
+IF ((schema != 3) & (schema != 4))
     CLOSE
-    PRINT "请用 Offner 1.5 界面生成归一化请求 TXT。"
+    PRINT "请选择 Offner 生成的逐像素或正向网格请求 TXT。"
     END
 ENDIF
 IF (count < 1)
@@ -178,7 +178,7 @@ FOR az, 0, 359, 1
         ENDIF
         IF (radiallo > 0)
             azfit = azfit+1
-            IF (azfit == 1)
+            IF ((schema == 3) & (azfit == 1))
                 fallbackx = radiallo*azx
                 fallbacky = radiallo*azy
                 testx = 0.98*fallbackx
@@ -238,7 +238,11 @@ model$ = $FILEPATH()
 title$ = $LENSNAME()
 date$ = $DATE()
 OUTPUT meta$
-PRINT "schema=OffnerPixelTrace-normalized-RET-3"
+IF (schema == 4)
+    PRINT "schema=OffnerForwardGrid-4"
+ELSE
+    PRINT "schema=OffnerPixelTrace-normalized-RET-3"
+ENDIF
 PRINT "model_path=", model$
 PRINT "model_title=", title$
 PRINT "created=", date$
@@ -251,7 +255,11 @@ PRINT "ray_aiming=", aiming
 PRINT "entrance_pupil_diameter_mm=", epd
 PRINT "near_axis_step=", nearstep
 PRINT "radius_policy=local XY radius; never silently double into diameter"
-PRINT "method=per-camera-pixel iterative RET targeting, no final coordinate interpolation"
+IF (schema == 4)
+    PRINT "method=one forward RAYTRACE per requested launch point"
+ELSE
+    PRINT "method=per-camera-pixel iterative RET targeting, no final coordinate interpolation"
+ENDIF
 PRINT "registration=normalized camera pupil matched to current-model traced RET bounds"
 OUTPUT SCREEN
 ! 九条近轴参考光线：中心、两组正负轴向差分；另追迹四个方位的半径扇形。
@@ -327,7 +335,7 @@ FOR sample, 1, 413, 1
         prv = RAYY(ret)*factor
     ENDIF
     ! 局部线性逆仅用于选择逐点求解初值。
-    IF ((sample <= 5) & (pok == 1))
+    IF ((schema == 3) & (sample <= 5) & (pok == 1))
         seedok = seedok+1
         IF (sample == 1)
             seedx = pru
@@ -356,6 +364,50 @@ NEXT
 OUTPUT SCREEN
 CONVERTFILEFORMAT reference$, 1
 seeddet = a11*a22-a12*a21
+IF (schema == 4)
+OUTPUT out$
+PRINT "JobID,RequestID,OriginalRow,OriginalColumn,launch_px,launch_py,ret_x_mm,ret_y_mm,",
+PRINT "mirror_x_mm,mirror_y_mm,valid,ray_error,vignette_surface,mirror_surface,ret_surface,",
+PRINT "wavelength_index,configuration,wavelength_um,stop_surface,field_hx,field_hy"
+FORMAT 24.15 EXP
+FOR item, 1, count, 1
+    IF (EOFF())
+        OUTPUT SCREEN
+        CLOSE
+        PRINT "输入文件提前结束。"
+        END
+    ENDIF
+    READ requestid, rowid, colid, px, py
+    IF ((requestid != item) | (px*px+py*py > 1.000000000001))
+        OUTPUT SCREEN
+        CLOSE
+        PRINT "发射瞳网格请求无效。"
+        END
+    ENDIF
+    RAYTRACE hx, hy, px, py, wave
+    err = RAYE()
+    vig = RAYV()
+    ok = 0
+    ru = 0
+    rv = 0
+    mx = 0
+    my = 0
+    IF ((err == 0) & (vig == 0))
+        ru = RAYX(ret)*factor
+        rv = RAYY(ret)*factor
+        mx = RAYX(sut)*factor
+        my = RAYY(sut)*factor
+        ok = 1
+    ENDIF
+    PRINT jobid,",",requestid,",",rowid,",",colid,",",px,",",py,",",ru,",",rv,",",mx,",",my,",",
+    PRINT ok,",",err,",",vig,",",sut,",",ret,",",wave,",",CONF(),",",WAVL(wave),",",actualstop,",",hx,",",hy
+NEXT
+CLOSE
+OUTPUT SCREEN
+CONVERTFILEFORMAT out$, 1
+PRINT "正向网格追迹完成：", out$
+END
+ENDIF
 OUTPUT out$
 PRINT "JobID,RequestID,OriginalRow,OriginalColumn,target_u_mm,target_v_mm,ret_x_mm,ret_y_mm,",
 PRINT "mirror_x_mm,mirror_y_mm,launch_px,launch_py,valid,status,residual_mm,ray_error,vignette_surface,",

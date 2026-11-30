@@ -2,6 +2,13 @@ function corrected=wfImportPixelTraceForData(data,c,sessionFile,resultFile,optio
 % GUI 绑定：只接受当前测量、当前配准及当前光学参数对应的追迹任务。
 if isempty(data),error('Offner:NoData','请先在主程序载入测量数据。');end
 s=load(sessionFile,'job');job=s.job;
+if nargin>=5&&isfield(options,'ForwardPupilDivisions')&&options.ForwardPupilDivisions>0 && ...
+        ~(isfield(job.Options,'ForwardPupilDivisions')&&job.Options.ForwardPupilDivisions>0)
+    if job.IsSubset&&~isfield(job,'MappingGridCells')
+        error('Offner:GridPreview','所选结果来自 %d 点预览。请选择 forward_grid_requests.txt.results.csv。',height(job.Requests));
+    end
+    error('Offner:GridTask','所选结果属于其他追迹方式。正向映射网格请选择 forward_grid_requests.txt.results.csv。');
+end
 keys={'Height_nm','Mask','XCamera_px','YCamera_px','Meta'};
 for k=1:numel(keys)
     name=keys{k};
@@ -37,6 +44,7 @@ if nargin>=5
 end
 corrected=wfImportPixelTrace(sessionFile,resultFile);
 corrected.Config.OutputStep_mm=c.OutputStep_mm;
+if isfield(c,'OutputSampling'),corrected.Config.OutputSampling=c.OutputSampling;end
 corrected.Config.OutputMode='coordinates';
 end
 

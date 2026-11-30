@@ -2,6 +2,10 @@ function corrected=wfImportPixelTrace(sessionFile,resultFile)
 % 按原像素身份回填直接追迹结果；拒绝混任务、缺行、重复或虚假收敛。
 s=load(sessionFile,'job');job=s.job;d=job.Data;c=job.Config;a=job.Options;
 if ~strcmp(job.Version,'OffnerPixelTrace-1.1'),error('Offner:PixelSchema','请使用本版重新生成请求。');end
+if isfield(a,'ForwardPupilDivisions')&&a.ForwardPupilDivisions>0
+    corrected=wfImportForwardGrid(job,resultFile);
+    return
+end
 r=readtable(resultFile,'VariableNamingRule','preserve');q=job.Requests;n=height(q);
 if isfield(a,'NormalizedRET')&&a.NormalizedRET
     [c,q]=wfResolveNormalizedRET(job,resultFile);
@@ -71,6 +75,11 @@ corrected=struct('Version','OffnerPixelTrace-1.1','OutputMode','coordinates', ..
     'Quantity','Unchanged file-calibrated scalar (nm); no additional OPD or sign conversion', ...
     'Axes','Mirror local projected XY; original camera matrix rows and columns retained', ...
     'ProductionReady',false,'PixelTraceJobID',job.JobID,'PixelTraceRequests',q,'Diagnostics',diagnostics);
+if isfield(job,'MappingGridCells')
+    requested=false(size(mask));requested(idx)=true;
+    corrected=wfApplyMappingGrid(corrected,job,requested);
+    report=corrected.MappingReport;
+end
 disp(report);
 end
 

@@ -51,6 +51,7 @@ report=struct('Format','XYZ ASCII, three columns, no header, space-delimited', .
     'CreatedUTC',char(datetime('now','TimeZone','UTC','Format','yyyy-MM-dd''T''HH:mm:ssXXX')), ...
     'ProductionReady',false);
 % 先验证全部输入，再写文件；JSON 不混入三列点数据，便于机床离线导入。
+if isfield(corrected,'GridCells'),report.MappingReport=corrected.MappingReport;end
 json=jsonencode(report);idx=find(mask);
 fid=fopen(filename,'w','n','UTF-8');
 if fid<0,error('Offner:Export','无法写入 XYZ 文件：%s',filename);end

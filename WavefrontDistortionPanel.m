@@ -84,6 +84,10 @@ classdef WavefrontDistortionPanel < handle
             obj.TraceSessionFile=job.SessionFile;
             obj.Info.Value={sprintf('已生成 %d / %d 个像素请求。',height(job.Requests),job.FullValidPixelCount); ...
                 job.RequestFile;'在 Zemax 运行本版 OffnerPixelTrace.ZPL，再回到此页导入结果。'};
+            if job.Options.ForwardPupilDivisions>0
+                obj.Info.Value={sprintf('已生成 %d 个发射瞳采样请求。',height(job.Requests)); ...
+                    job.RequestFile;'在 Zemax 运行本版 OffnerPixelTrace.ZPL。'};
+            end
         end
 
         function corrected=importPixelTrace(obj,sessionFile,resultFile)
@@ -105,7 +109,7 @@ classdef WavefrontDistortionPanel < handle
             point=wfQueryPixelTraceSample(obj.requireResult(),x,y,plane);
             obj.Query.Value={sprintf('原像素 (%g, %g)，第 %d 行第 %d 列。', ...
                 point.Camera_px,point.OriginalRow,point.OriginalColumn); ...
-                sprintf('主镜 (%.6g, %.6g) mm；高度 %.6g nm。',point.Mirror_mm,point.Value_nm); ...
+                sprintf('主镜 (%.6g, %.6g) mm；高度 %.6g nm。%s。',point.Mirror_mm,point.Value_nm,point.Meaning); ...
                 sprintf('相对近轴偏移 (%.6g, %.6g) mm。',point.NonlinearOffsetFromNearAxis_mm)};
             obj.clearMarkers();
             hold(obj.AxOriginal,'on');
@@ -127,20 +131,28 @@ classdef WavefrontDistortionPanel < handle
     methods (Access=private)
         function buildTaskTab(obj,tabs)
             tab=uitab(tabs,'Title','追迹任务','Tag','OffnerPixelTraceTab');
-            g=obj.controlGrid(tab,5);
-            g.RowHeight={30,30,30,30,70};
+            g=obj.controlGrid(tab,8);
+            g.RowHeight={30,30,30,30,30,30,30,70};
             obj.place(uilabel(g,'Text','请求范围'),1,1);
-            obj.C.Scope=uidropdown(g,'Items',{'全部有效像素','200 点预览'},'Tag','OffnerTraceScope');
+            obj.C.Scope=uidropdown(g,'Items',{'全部有效像素','正向映射网格','200 点预览'},'Tag','OffnerTraceScope');
             obj.place(obj.C.Scope,1,2);
             obj.C.Step=obj.number(g,2,'输出间距 mm','TraceOutputStep',1,[eps Inf],@() obj.updateStep());
             obj.place(uilabel(g,'Text','校正图方向'),3,1);
             obj.C.View=uidropdown(g,'Items',{'主镜原坐标','与相机同向'}, ...
-                'Tag','OffnerTraceView','ValueChangedFcn',@(~,~) obj.safe(@() obj.changeView()));
+                'Value','与相机同向','Tag','OffnerTraceView', ...
+                'ValueChangedFcn',@(~,~) obj.safe(@() obj.changeView()));
             obj.place(obj.C.View,3,2);
             obj.button(g,4,[1 2],'ZPL 宏位置…','OffnerTraceMacro',@() obj.chooseMacroLocation());
+            obj.C.GridStep=obj.number(g,5,'网格细度','TraceGridStep',40,[4 256],[]);
+            obj.C.GridTolerance=obj.number(g,6,'网格校验阈值 / μm','TraceGridTolerance',5,[eps Inf],[]);
+            obj.place(uilabel(g,'Text','DAT / XYZ 导出'),7,1);
+            obj.C.OutputSampling=uidropdown(g,'Items',{'原值落格','连续网格（局部补点）'}, ...
+                'ItemsData',{'original','continuous'},'Tag','OffnerTraceOutputSampling', ...
+                'ValueChangedFcn',@(~,~) obj.updateStep());
+            obj.place(obj.C.OutputSampling,7,2);
             note=uilabel(g,'WordWrap','on', ...
-                'Text','相机归一化位置对应 RET 归一化位置，忽略干涉仪内部畸变。DAT 和标准 XYZ 按输出间距落格。');
-            obj.place(note,5,[1 2]);
+                'Text','网格细度越大，Zemax 追迹点越多。输出间距单独决定 DAT 和标准 XYZ 的格点距离。');
+            obj.place(note,8,[1 2]);
         end
 
         function buildCalibrationTab(obj,tabs)
@@ -192,6 +204,11 @@ classdef WavefrontDistortionPanel < handle
             options.NormalizedRET=true;
             options.MaxPixels=200;
             if strcmp(obj.C.Scope.Value,'全部有效像素'),options.MaxPixels=Inf;end
+            if strcmp(obj.C.Scope.Value,'正向映射网格')
+                options.MaxPixels=Inf;
+                options.ForwardPupilDivisions=obj.C.GridStep.Value;
+                options.GridTolerance_mm=obj.C.GridTolerance.Value/1000;
+            end
         end
 
         function config=readGeometry(obj)
@@ -202,6 +219,7 @@ classdef WavefrontDistortionPanel < handle
             config.MirrorDiameter_mm=obj.C.Diameter.Value;
             config.MirrorCenter_mm=[obj.C.MirrorX.Value obj.C.MirrorY.Value];
             config.OutputStep_mm=obj.C.Step.Value;
+            config.OutputSampling=obj.C.OutputSampling.Value;
             config.OutputMode='coordinates';
         end
 
@@ -226,10 +244,22 @@ classdef WavefrontDistortionPanel < handle
             xlabel(obj.AxOffset,'主镜 X / mm');ylabel(obj.AxOffset,'主镜 Y / mm');
             r=result.MappingReport;
             scope='全量';if r.IsSubset,scope='预览';end
-            obj.Info.Value={sprintf('%s：请求 %d，收敛 %d，失败 %d，口径内 %d。', ...
-                scope,r.RequestCount,r.ConvergedCount,r.FailedCount,r.AcceptedCount); ...
-                sprintf('RET 最大命中残差 %.3g mm。',r.MaxResidualRET_mm)};
-            obj.Query.Value={'点击原始图或校正图，查看已追迹样点的坐标和高度。'};
+            if isfield(r,'GridDivisions')
+                obj.Info.Value={sprintf('正向网格：发射 %d 条采样光线，像素覆盖 %.2f%%。',r.RequestCount,100*r.Coverage); ...
+                    sprintf('通过单元 %d / %d；最大校验差 %.3g μm。', ...
+                    r.PassedGridCells,r.GridCells,1000*r.MaxPassedCheckError_mm)};
+            elseif isfield(r,'GridStep_px')
+                obj.Info.Value={sprintf('映射网格：追迹 %d / %d，坐标覆盖 %.2f%%。', ...
+                    r.RequestCount,r.FullValidPixelCount,100*r.Coverage); ...
+                    sprintf('网格通过 %d / %d；直接 %d，插值 %d。', ...
+                    r.PassedGridCells,r.GridCells,r.DirectAcceptedCount,r.InterpolatedCount); ...
+                    sprintf('通过网格最大校验误差 %.3g μm。',1000*r.MaxPassedCheckError_mm)};
+            else
+                obj.Info.Value={sprintf('%s：请求 %d，收敛 %d，失败 %d，口径内 %d。', ...
+                    scope,r.RequestCount,r.ConvergedCount,r.FailedCount,r.AcceptedCount); ...
+                    sprintf('RET 最大命中残差 %.3g mm。',r.MaxResidualRET_mm)};
+            end
+            obj.Query.Value={'点击原始图或校正图，查看样点的坐标、高度和来源。'};
         end
 
         function renderCorrectedView(obj)
@@ -246,11 +276,18 @@ classdef WavefrontDistortionPanel < handle
             viewXY=[result.X_mm(ids),result.Y_mm(ids)]*transform;
             points=scatter(obj.AxCorrected,viewXY(:,1),viewXY(:,2),6,result.Values_nm(ids),'filled');
             points.ButtonDownFcn=@(~,e) obj.pick(e,'mirror');
+            heading='校正后原始样点（nm）';
+            r=result.MappingReport;
+            if isfield(r,'GridDivisions')||isfield(r,'GridStep_px')
+                heading=sprintf('网格校正干涉图（覆盖 %.2f%%，nm）',100*r.Coverage);
+            elseif r.IsSubset
+                heading=sprintf('追迹预览（%d 个有效点，nm）',r.AcceptedCount);
+            end
             if cameraAligned
-                obj.labelMap(obj.AxCorrected,'校正后样点（相机同向视图，nm）', ...
+                obj.labelMap(obj.AxCorrected,heading, ...
                     '显示 X / mm','显示 Y / mm','normal');
             else
-                obj.labelMap(obj.AxCorrected,'校正后原始样点（nm）', ...
+                obj.labelMap(obj.AxCorrected,heading, ...
                     '主镜 X / mm','主镜 Y / mm','normal');
             end
         end
@@ -263,13 +300,13 @@ classdef WavefrontDistortionPanel < handle
                 obj.C.View.Value='主镜原坐标';
                 rethrow(errorInfo);
             end
-            obj.Query.Value={'点击样点可查看实际主镜 X、Y。相机同向只改变校正图显示。'};
+            obj.Query.Value={'点选显示实际主镜 X、Y。标准 DAT / XYZ 始终按相机方向导出。'};
         end
 
         function clearResult(obj)
             obj.Corrected=[];
             obj.MirrorView=eye(2);
-            obj.C.View.Value='主镜原坐标';
+            obj.C.View.Value='与相机同向';
             obj.clearMarkers();
             cla(obj.AxCorrected);colorbar(obj.AxCorrected,'off');title(obj.AxCorrected,'校正后样点');
             cla(obj.AxRadial);legend(obj.AxRadial,'off');title(obj.AxRadial,'四方向径向偏移');
@@ -303,7 +340,8 @@ classdef WavefrontDistortionPanel < handle
         function updateStep(obj)
             if ~isempty(obj.Corrected)
                 obj.Corrected.Config.OutputStep_mm=obj.C.Step.Value;
-                obj.Info.Value={'已更新 DAT / 标准 XYZ 输出间距。'};
+                obj.Corrected.Config.OutputSampling=obj.C.OutputSampling.Value;
+                obj.Info.Value={'已更新 DAT / 标准 XYZ 导出设置。'};
             end
         end
 
@@ -317,7 +355,12 @@ classdef WavefrontDistortionPanel < handle
         function chooseImport(obj)
             start=pwd;
             if isfile(obj.TraceSessionFile),start=fileparts(obj.TraceSessionFile);end
-            [f,p]=uigetfile('*.results.csv','选择 Zemax 逐像素追迹结果',start);
+            filter='*.results.csv';
+            if strcmp(obj.C.Scope.Value,'正向映射网格')
+                filter={'forward_grid_requests.txt.results.csv','正向映射网格结果'; ...
+                    '*.results.csv','所有 Zemax 追迹结果'};
+            end
+            [f,p]=uigetfile(filter,'选择 Zemax 追迹结果',start);
             if isequal(f,0),return;end
             resultFile=fullfile(p,f);
             sessionFile=fullfile(p,'pixel_trace_session.mat');
@@ -334,8 +377,12 @@ classdef WavefrontDistortionPanel < handle
             root=fileparts(mfilename('fullpath'));
             group='OffnerPixelTrace';
             key='NormalizedRETMacroPath';
+            forward=strcmp(obj.C.Scope.Value,'正向映射网格');
             preferred=getpref(group,key,'');
-            [file,valid]=wfResolveTraceMacro(root,preferred);
+            [file,valid]=wfResolveTraceMacro(root,preferred,forward);
+            if forward&&~valid&&isfile(file)
+                [file,valid]=wfResolveTraceMacro(root,'',true);
+            end
             if valid
                 choice=uiconfirm(fig,file,'当前 ZPL 宏位置', ...
                     'Options',{'打开所在文件夹','更换位置','关闭'}, ...
@@ -356,13 +403,13 @@ classdef WavefrontDistortionPanel < handle
             start=fileparts(file);
             if ~isfolder(start),start=fullfile(root,'normalized_ret');end
             if ~isfolder(start),start=root;end
-            [name,folder]=uigetfile('*.zpl','选择本版 OffnerPixelTrace.ZPL',start);
+            [name,folder]=uigetfile('*.zpl','选择与当前追迹模式对应的宏',start);
             if isequal(name,0),return;end
-            [file,valid]=wfResolveTraceMacro(root,fullfile(folder,name));
+            [file,valid]=wfResolveTraceMacro(root,fullfile(folder,name),forward);
             if ~valid
                 error('Offner:MacroProtocol','该 ZPL 与本版归一化 RET 请求不匹配。请选择同版宏。');
             end
-            bundled=wfResolveTraceMacro(root);
+            bundled=wfResolveTraceMacro(root,'',forward);
             if strcmpi(file,bundled)
                 setpref(group,key,'');
             else
@@ -413,7 +460,11 @@ classdef WavefrontDistortionPanel < handle
             if isempty(obj.Corrected),return;end
             xy=reshape(event.IntersectionPoint(1:2),1,2);
             if strcmp(plane,'mirror'),xy=xy*obj.MirrorView.';end
-            obj.safe(@() obj.queryDefect(xy(1),xy(2),plane));
+            try
+                obj.queryDefect(xy(1),xy(2),plane);
+            catch errorInfo
+                obj.Query.Value={errorInfo.message};
+            end
         end
 
         function safe(obj,callback)
@@ -433,7 +484,8 @@ classdef WavefrontDistortionPanel < handle
         function control=number(obj,parent,row,label,tag,value,limits,callback)
             obj.place(uilabel(parent,'Text',label,'FontSize',11),row,1);
             control=uieditfield(parent,'numeric','Value',value,'Limits',limits,'Tag',['Offner' tag], ...
-                'ValueChangedFcn',@(~,~) callback());
+                'ValueChangedFcn',[]);
+            if ~isempty(callback),control.ValueChangedFcn=@(~,~) callback();end
             obj.place(control,row,2);
         end
     end

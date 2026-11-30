@@ -15,5 +15,8 @@ if rcond(linear)<1e-10
 end
 [U,~,V]=svd(linear);
 R=V*U.';
+% Preserve exact flips and quarter turns when the fit differs only by roundoff.
+axisTransform=round(R);
+if norm(R-axisTransform,'fro')<=1e-6,R=axisTransform;end
 end
 

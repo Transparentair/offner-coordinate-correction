@@ -1,8 +1,15 @@
 function [data,registration]=wfMakeZygoExportData(corrected)
-% 将规则镜面网格编码成标准 ZYGO 相机索引，不在此处采样或插值。
-% 文件第一行对应镜面 +Y 侧；x 向右，像素 y 向下。
+% Write trace results on a camera-aligned grid; keep an inverse to mirror XY.
 scatterReport=[];
+R=eye(2);cameraAligned=false;
 if isfield(corrected,'OutputMode')&&strcmp(corrected.OutputMode,'coordinates')
+    if isfield(corrected,'Irregular')&&all(isfield(corrected.Irregular,{'CameraX_px','CameraY_px'}))
+        R=wfPixelTraceViewTransform(corrected);
+        cameraAligned=true;
+        gridXY=[corrected.X_mm(:),corrected.Y_mm(:)]*R;
+        corrected.X_mm=reshape(gridXY(:,1),size(corrected.Mask));
+        corrected.Y_mm=reshape(gridXY(:,2),size(corrected.Mask));
+    end
     [corrected,scatterReport]=wfRasterizeOriginalPoints(corrected);
 elseif ~isfield(corrected,'OutputMode')||~strcmp(corrected.OutputMode,'regular')
     error('Offner:OutputMode','Unsupported export mode.');
@@ -20,7 +27,7 @@ m=corrected.SourceMeta;
 if m.WrappedFlag~=0,error('Wavefront:WriteWrapped','拒绝将未解包裹的数据导出为连接相位。');end
 % DAT 的相位标记 2 不属于 Format 1；明确输出其支持的高分辨率 1。
 m.PhaseResolutionTag=1;m.HeaderFormat=1;m.HeaderBytes=834;m.Magic=hex2dec('881B036F');
-center=corrected.Config.MirrorCenter_mm;radius=corrected.Config.MirrorDiameter_mm/2;
+center=reshape(corrected.Config.MirrorCenter_mm,1,2)*R;radius=corrected.Config.MirrorDiameter_mm/2;
 reference=[floor((center(1)-radius)/s)*s,ceil((center(2)+radius)/s)*s];
 origin=round([(x(1)-reference(1))/s,(reference(2)-y(end))/s]);
 camera=[ceil((center(1)+radius-reference(1))/s)+1,ceil((reference(2)-(center(2)-radius))/s)+1];
@@ -40,9 +47,11 @@ data=struct('Filename','','Meta',m,'RawHeader',uint8([]),'RawCounts',int32([]), 
     'XCamera_px',pixelX,'YCamera_px',pixelY);
 storedStep=m.CameraResolution_m*1e3;
 registration=struct('Format','ZYGO regular-grid pixel-to-mirror registration', ...
-    'MirrorReference_mm',reference,'PixelOrigin',origin,'CameraSize_px',camera, ...
-    'XEquation','MirrorX_mm = MirrorReference_mm(1) + PixelX * StoredStep_mm', ...
-    'YEquation','MirrorY_mm = MirrorReference_mm(2) - PixelY * StoredStep_mm', ...
+    'GridReference_mm',reference,'PixelOrigin',origin,'CameraSize_px',camera, ...
+    'CameraAligned',cameraAligned,'GridToMirrorRowMatrix',R.', ...
+    'XEquation','GridX_mm = GridReference_mm(1) + PixelX * StoredStep_mm', ...
+    'YEquation','GridY_mm = GridReference_mm(2) - PixelY * StoredStep_mm', ...
+    'MirrorEquation','[MirrorX_mm, MirrorY_mm] = [GridX_mm, GridY_mm] * GridToMirrorRowMatrix', ...
     'RequestedStep_mm',s,'StoredStep_mm',storedStep, ...
     'LateralRoundingMax_mm',max([abs(reference(1)+pixelX*storedStep-x), ...
         abs(reference(2)-pixelY*storedStep-fliplr(y))]), ...
@@ -50,5 +59,14 @@ registration=struct('Format','ZYGO regular-grid pixel-to-mirror registration', .
     'GridSize',size(Z),'SourceFile',corrected.SourceFile,'CorrectionVersion',corrected.Version, ...
     'Config',corrected.Config,'MappingFile',corrected.Mapping.Filename,'Quantity',corrected.Quantity, ...
     'CreatedUTC',corrected.CreatedUTC,'ProductionReady',false);
-if ~isempty(scatterReport),registration.ForwardMapping=scatterReport;end
+if ~cameraAligned
+    registration.MirrorReference_mm=reference;
+    registration.XEquation='MirrorX_mm = MirrorReference_mm(1) + PixelX * StoredStep_mm';
+    registration.YEquation='MirrorY_mm = MirrorReference_mm(2) - PixelY * StoredStep_mm';
+end
+if ~isempty(scatterReport)
+    registration.ForwardMapping=scatterReport;
+    registration.AdditionalSurfaceInterpolation=scatterReport.SurfaceInterpolated;
+end
+if isfield(corrected,'GridCells'),registration.MappingReport=corrected.MappingReport;end
 end

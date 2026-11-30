@@ -11,6 +11,7 @@
 *.zip
 *.asv
 pixel_requests.txt
+forward_grid_requests.txt
 *.results.csv.*
 *.dat.json
 *.xyz.json

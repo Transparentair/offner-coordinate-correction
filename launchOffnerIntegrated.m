@@ -3,5 +3,5 @@ function app=launchOffnerIntegrated()
 root=fileparts(mfilename('fullpath'));
 addpath(root,'-begin');addpath(fullfile(root,'pixel_trace_v1_1'),'-begin');
 app=WavefrontApp;
-app.UIFigure.Name=[app.UIFigure.Name '（Offner 1.5.2）'];
+app.UIFigure.Name=[app.UIFigure.Name '（Offner 1.6.4）'];
 end

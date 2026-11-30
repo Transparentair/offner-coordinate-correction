@@ -1,5 +1,5 @@
 function [grid,report]=wfRasterizeOriginalPoints(corrected)
-% Forward scatter only; never interpolate, average or fill surface values.
+% Forward rounding with optional interpolation of supported empty cells.
 s=corrected.Config.OutputStep_mm;
 validateattributes(s,{'numeric'},{'scalar','finite','positive'});
 valid=corrected.Mask & isfinite(corrected.Values_nm) & isfinite(corrected.X_mm) & isfinite(corrected.Y_mm);
@@ -30,4 +30,15 @@ report=struct('Method','Forward pixel rounding; nearest-center source wins; orig
     'TargetLinearIndex',chosen(:,1),'OriginalLinearIndex',chosen(:,3));
 grid=corrected;grid.X_mm=(lo(1)+(0:n(1)-1))*s;grid.Y_mm=(lo(2)+(0:n(2)-1))*s;
 grid.Values_nm=Z;grid.Mask=mask;
+if isfield(corrected.Config,'OutputSampling')&&strcmp(corrected.Config.OutputSampling,'continuous')
+    [grid,filled]=wfFillSupportedGridGaps(grid,corrected,valid);
+    report.Method='Forward rounding with local linear sampling of supported empty cells';
+    report.SurfaceInterpolated=~isempty(filled);
+    report.ExistingGridValuesPreserved=true;
+    report.InterpolatedPixelCount=numel(filled);
+    report.InterpolatedTargetLinearIndex=filled;
+    report.EmptyPixelCount=nnz(~grid.Mask);
+    report.ValidPixelCount=nnz(grid.Mask);
+    report.InterpolationMaskPolicy='Only empty target pixels inside a triangle of a fully valid 2-by-2 camera cell';
+end
 end

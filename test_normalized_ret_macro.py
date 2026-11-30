@@ -58,7 +58,7 @@ class Rays:
 
 def run(cutrad, nx, ny, *, rotated=False, nonlinear=False, obscuration=0):
     rays = Rays(nonlinear, obscuration)
-    env = dict(trace=rays.trace, SQRT=math.sqrt, ABSO=abs, ACOS=math.acos,
+    env = dict(schema=3, trace=rays.trace, SQRT=math.sqrt, ABSO=abs, ACOS=math.acos,
                COSI=math.cos, SINE=math.sin, RAYE=rays.error, RAYV=rays.vignette,
                RAYX=lambda surf: rays.xy(surf)[0], RAYY=lambda surf:rays.xy(surf)[1],
                hx=0, hy=0, wave=1, sut=6, ret=11, factor=1, mcx=0, mcy=0,
@@ -95,6 +95,8 @@ for line in macro.splitlines():
     assert all(len(t)<360 for t in re.findall(r'"([^"]*)"',s))
 assert not stack
 reads=[line.strip()[5:].split(',') for line in macro.splitlines() if line.strip().startswith('READ ')]
-assert list(map(len,reads))==[22,7]
+assert list(map(len,reads))==[22,5,7]
+forward=macro[macro.index('FOR item, 1, count, 1'):macro.index('PRINT "正向网格追迹完成')]
+assert forward.count('RAYTRACE ')==1 and forward.count('FOR ')==1
 print('PASS: current-model bounds, 680 mm clipping, rotated axes, nonlinear hits, obscured center and unreachable targets (analytic fixtures)')
 

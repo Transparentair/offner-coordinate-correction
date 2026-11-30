@@ -4,7 +4,8 @@ if nargin<4,options=struct;end
 a=struct('MirrorSurface',6,'RETSurface',11,'WavelengthIndex',1, ...
     'StopSurface',6,'BaselineStep',1e-4, ...
     'Configuration',1,'Wavelength_um',.6328,'Field',[0 0],'ToleranceRET_mm',1e-7, ...
-    'MaxIterations',20,'DifferenceStep',1e-5,'MaxPixels',Inf,'SeedMapping',[],'NormalizedRET',false);
+    'MaxIterations',20,'DifferenceStep',1e-5,'MaxPixels',Inf,'SeedMapping',[],'NormalizedRET',false, ...
+    'GridStep_px',0,'GridTolerance_mm',0.005,'ForwardPupilDivisions',0);
 fields=fieldnames(options);
 if ~all(ismember(fields,fieldnames(a))),error('Offner:PixelOptions','未知选项。');end
 for k=1:numel(fields),a.(fields{k})=options.(fields{k});end
@@ -21,6 +22,16 @@ if ~(isscalar(a.MaxPixels)&&a.MaxPixels>=4&&(isinf(a.MaxPixels)||a.MaxPixels==fi
     error('Offner:PixelOptions','MaxPixels 必须是至少 4 的整数或 Inf。');
 end
 validateattributes(a.NormalizedRET,{'logical'},{'scalar'});
+validateattributes(a.GridStep_px,{'numeric'},{'scalar','integer','finite','nonnegative'});
+validateattributes(a.GridTolerance_mm,{'numeric'},{'scalar','positive','finite'});
+validateattributes(a.ForwardPupilDivisions,{'numeric'},{'scalar','integer','finite','nonnegative','<=',256});
+forward=a.ForwardPupilDivisions>0;
+if forward && (a.ForwardPupilDivisions<4 || ~a.NormalizedRET || a.GridStep_px~=0 || isfinite(a.MaxPixels))
+    error('Offner:ForwardGrid','正向网格需要归一化 RET，网格每轴分为 4 至 256 个单元。');
+end
+if a.GridStep_px~=0 && (a.GridStep_px<4 || ~a.NormalizedRET || isfinite(a.MaxPixels))
+    error('Offner:MappingGrid','网格追迹需要归一化 RET、至少 4 px 的网格间距和完整网格请求。');
+end
 if a.NormalizedRET
     validateattributes(c.MirrorDiameter_mm,{'numeric'},{'scalar','nonnegative','finite'});
     validateattributes(c.Rotation_deg,{'numeric'},{'scalar','real','finite'});
@@ -69,7 +80,10 @@ end
 % 种子只影响迭代起点；最终位置必须来自收敛后的真实追迹。
 seed=seed./max(1,vecnorm(seed,2,2)/.98);
 chosen=1:numel(idx);
-if isfinite(a.MaxPixels)&&numel(idx)>a.MaxPixels
+if a.GridStep_px>0
+    [selected,cells]=wfPrepareMappingGrid(data.Mask&isfinite(data.Height_nm),a.GridStep_px);
+    chosen=find(selected(idx));
+elseif isfinite(a.MaxPixels)&&numel(idx)>a.MaxPixels
     chosen=unique(round(linspace(1,numel(idx),a.MaxPixels)));
 end
 idx=idx(chosen);P=P(chosen,:);U=U(chosen,:);normP=normP(chosen,:);seed=seed(chosen,:);
@@ -78,6 +92,12 @@ requests=table((1:n)',row,col,P(:,1),P(:,2),normP(:,1),normP(:,2),U(:,1),U(:,2),
     seed(:,1),seed(:,2),'VariableNames',{'RequestID','OriginalRow','OriginalColumn', ...
     'camera_x_px','camera_y_px','norm_x','norm_y','target_u_mm','target_v_mm','seed_px','seed_py'});
 if a.NormalizedRET,requests=requests(:,1:7);end
+requestName='pixel_requests.txt';
+if forward
+    requests=wfForwardPupilRequests(a.ForwardPupilDivisions);
+    n=height(requests);
+    requestName='forward_grid_requests.txt';
+end
 directory=char(directory);
 if isfolder(directory)||isfile(directory),error('Offner:ExportExists','请求目录已存在，禁止覆盖。');end
 [ok,msg]=mkdir(directory);if ~ok,error('Offner:PixelWrite','%s',msg);end
@@ -90,7 +110,8 @@ job=struct('Version','OffnerPixelTrace-1.1','JobID',jobID, ...
     'CameraBounds_px',[lo;hi],'FullValidPixelCount',nnz(data.Mask&isfinite(data.Height_nm)), ...
     'IsSubset',n<nnz(data.Mask&isfinite(data.Height_nm)), ...
     'SessionFile',fullfile(directory,'pixel_trace_session.mat'), ...
-    'RequestFile',fullfile(directory,'pixel_requests.txt'));
+    'RequestFile',fullfile(directory,requestName));
+if a.GridStep_px>0,job.MappingGridCells=cells;end
 fid=fopen(job.RequestFile,'w','n','UTF-8');
 if fid<0,error('Offner:PixelWrite','无法写请求文件。');end
 cleanup=onCleanup(@() fclose(fid));
@@ -101,6 +122,7 @@ if a.NormalizedRET
     header=[header c.MirrorDiameter_mm/2 reshape(c.MirrorCenter_mm,1,2), ...
         cosd(c.Rotation_deg) sind(c.Rotation_deg) 1-2*c.FlipX 1-2*c.FlipY];
 end
+if forward,header(1)=4;end
 fprintf(fid,[repmat('%.17g ',1,numel(header)-1) '%.17g\n'],header);
 fprintf(fid,[repmat('%.17g ',1,width(requests)-1) '%.17g\n'],table2array(requests).');
 clear cleanup

@@ -1,5 +1,8 @@
-function [file,valid]=wfResolveTraceMacro(projectRoot,preferredFile)
+function [file,valid]=wfResolveTraceMacro(projectRoot,preferredFile,forward)
 % Resolve the configured macro, or the copy relative to the current program.
+if nargin<3,forward=false;end
+schema='OffnerPixelTrace-normalized-RET-3';
+if forward,schema='OffnerForwardGrid-4';end
 if nargin<2||isempty(preferredFile)
     file=fullfile(projectRoot,'normalized_ret','OffnerPixelTrace.ZPL');
 else
@@ -22,7 +25,7 @@ else
     % The protocol marker is plain ASCII in UTF-8 or an ANSI script.
     source=char(bytes);
 end
-marker='(?m)^[ \t]*PRINT[ \t]+"schema=OffnerPixelTrace-normalized-RET-3"[ \t\r]*$';
+marker=['(?m)^[ \t]*PRINT[ \t]+"schema=' schema '"[ \t\r]*$'];
 valid=~isempty(regexpi(source,marker,'once'));
 end
 
