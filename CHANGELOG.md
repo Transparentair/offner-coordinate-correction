@@ -1,5 +1,9 @@
 # 版本记录
 
+## v2.0.1
+
+- 三维视图切换为 OpenGL，拖动时只更新视角，数据切换时更新网格。
+
 ## v2.0.0
 
 - 首个 Windows x64 便携版，无需 MATLAB、MATLAB Runtime 或单独安装 Python。

@@ -60,3 +60,37 @@ def self_test(app,window,args):
     out.write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding="utf-8")
     window.close()
     return 0
+
+
+def surface_test(app,window,args):
+    if len(args)!=2:
+        raise ValueError("--surface-test needs a measurement and an output JSON path.")
+    path,out=map(Path,args)
+    try:
+        data=read_measurement(path)
+        window.resize(1280,850);window.move(-24000,-24000)
+        window.loaded(data);window.analysis_tabs.setCurrentIndex(1)
+        window.show()
+        canvas=window.surface.canvas
+        for _ in range(10):app.processEvents()
+        assert canvas.isValid() and canvas.upload_count==1
+        initial=canvas.grabFramebuffer();center=canvas.rect().center()
+        QTest.mousePress(canvas,Qt.MouseButton.LeftButton,pos=center)
+        elapsed=[]
+        for n in range(120):
+            t=time.perf_counter()
+            QTest.mouseMove(canvas,center+QPoint(n-60,n%36-18),0)
+            rendered=canvas.grabFramebuffer()
+            elapsed.append((time.perf_counter()-t)*1000)
+        QTest.mouseRelease(canvas,Qt.MouseButton.LeftButton,pos=center)
+        assert not rendered.isNull() and initial!=rendered and canvas.upload_count==1
+        report=dict(passed=True,triangle_count=(len(canvas.mesh)-36)//3,uploads=canvas.upload_count,
+                    rotation_frames=len(elapsed),p95_ms=float(np.percentile(elapsed,95)),
+                    median_ms=float(np.median(elapsed)),max_ms=max(elapsed),renderer="OpenGL",qt_platform=app.platformName())
+    except Exception:
+        import traceback
+        out.write_text(traceback.format_exc(),encoding="utf-8")
+        return 1
+    out.write_text(json.dumps(report,indent=2),encoding="utf-8")
+    window.close()
+    return 0

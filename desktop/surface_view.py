@@ -1,0 +1,172 @@
+"""GPU-backed height surface. The mesh is rebuilt only when the data changes."""
+import numpy as np
+from matplotlib import colormaps
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QMatrix4x4, QSurfaceFormat
+from PySide6.QtOpenGL import QOpenGLBuffer, QOpenGLShader, QOpenGLShaderProgram, QOpenGLVertexArrayObject
+from PySide6.QtOpenGLWidgets import QOpenGLWidget
+from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
+
+
+VERTEX_SHADER="""#version 330 core
+layout(location=0) in vec3 position;
+layout(location=1) in vec3 color;
+uniform mat4 view_projection;
+out vec3 surface_color;
+void main() {
+    gl_Position = view_projection * vec4(position, 1.0);
+    surface_color = color;
+}
+"""
+FRAGMENT_SHADER="""#version 330 core
+in vec3 surface_color;
+out vec4 fragment;
+void main() {
+    fragment = vec4(surface_color, 1.0);
+}
+"""
+
+
+def surface_geometry(height, pitch, limit=230):
+    """Make a colored mesh from neighboring finite samples, preserving holes."""
+    h,w=height.shape
+    step=max(1,(max(h,w)-1+limit-2)//(limit-1))
+    r=np.r_[np.arange(0,h-1,step),h-1];c=np.r_[np.arange(0,w-1,step),w-1]
+    sampled=height[np.ix_(r,c)]
+    good=np.isfinite(sampled)
+    if not good.any():
+        return np.empty((0,6),np.float32), "无有效高度"
+    finite=height[np.isfinite(height)]
+    low,high=np.percentile(finite,[1,99])
+    span=max(high-low,np.finfo(float).eps)
+    zmin,zmax=finite.min(),finite.max()
+    zspan=max(zmax-zmin,np.finfo(float).eps)
+    x,y=np.meshgrid((c-(w-1)/2)/max(w-1,h-1,1)*2,((h-1)/2-r)/max(w-1,h-1,1)*2)
+    level=np.where(good,np.clip((sampled-low)/span,0,1),0)
+    z=np.where(good,((sampled-zmin)/zspan-.5)*.85,0)
+    color=colormaps["turbo"](level)[...,:3]
+    samples=np.concatenate((np.dstack((x,y,z)),color),axis=2)
+    # Traverse each quad by two triangles. Never draw a triangle through NaNs.
+    ids=np.arange(sampled.size).reshape(sampled.shape)
+    a=ids[:-1,:-1];b=ids[:-1,1:];c=ids[1:,:-1];d=ids[1:,1:]
+    tris=np.stack((a,b,d,a,d,c),axis=-1).reshape(-1,3)
+    tris=tris[good.ravel()[tris].all(axis=1)]
+    surface=samples.reshape(-1,6)[tris.ravel()]
+    # Fine, neutral reference grid under the surface.
+    grey=(.71,.77,.84)
+    lines=[]
+    for v in np.linspace(-1,1,9):
+        lines.extend(((v,-1,-.96,*grey),(v,1,-.96,*grey),(-1,v,-.96,*grey),(1,v,-.96,*grey)))
+    unit="mm" if pitch>0 else "px"
+    scale=pitch if pitch>0 else 1
+    caption=f"X {(w-1)*scale:.3g} × Y {(h-1)*scale:.3g} {unit}  ·  高度色标 {low:.3g} 至 {high:.3g} nm"
+    return np.ascontiguousarray(np.vstack((lines,surface)),dtype=np.float32),caption
+
+
+class SurfaceCanvas(QOpenGLWidget):
+    def __init__(self):
+        super().__init__()
+        fmt=QSurfaceFormat();fmt.setVersion(3,3);fmt.setProfile(QSurfaceFormat.OpenGLContextProfile.CoreProfile)
+        fmt.setDepthBufferSize(24);fmt.setSwapInterval(1)
+        self.setFormat(fmt)
+        self.setMinimumSize(240,200)
+        self.mesh=np.empty((0,6),dtype=np.float32)
+        self.program=None;self.buffer=None;self.frame_count=0;self.upload_count=0
+        self.heading=-35.;self.incline=36.;self.magnification=1.;self.offset=[0.,0.]
+        self.pending=True;self.drag=None
+
+    def reset(self):
+        self.heading=-35.;self.incline=36.;self.magnification=1.;self.offset=[0.,0.];self.update()
+
+    def update_mesh(self,mesh):
+        self.mesh=mesh;self.pending=True;self.update()
+
+    def initializeGL(self):
+        self.gl=self.context().functions();self.gl.initializeOpenGLFunctions()
+        self.program=QOpenGLShaderProgram(self)
+        stages=[(QOpenGLShader.ShaderTypeBit.Vertex,VERTEX_SHADER),(QOpenGLShader.ShaderTypeBit.Fragment,FRAGMENT_SHADER)]
+        if not all(self.program.addShaderFromSourceCode(kind,source) for kind,source in stages) or not self.program.link():
+            raise RuntimeError(self.program.log())
+        self.buffer=QOpenGLBuffer();self.buffer.create()
+        self.vao=QOpenGLVertexArrayObject(self);self.vao.create()
+        self.context().aboutToBeDestroyed.connect(self.release_gl)
+        self.pending=True
+
+    def release_gl(self):
+        self.makeCurrent()
+        self.vao.destroy();self.buffer.destroy()
+        self.doneCurrent();self.program=None
+
+    def paintGL(self):
+        if self.program is None:
+            return
+        gl=self.gl
+        gl.glClearColor(.96,.975,.99,1.)
+        gl.glEnable(0x0B71)  # GL_DEPTH_TEST
+        gl.glClear(0x4000|0x0100)  # GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT
+        self.vao.bind();self.program.bind()
+        if self.pending:
+            self.buffer.bind();self.buffer.allocate(self.mesh.tobytes(),self.mesh.nbytes)
+            for index in (0,1):
+                self.program.enableAttributeArray(index)
+                self.program.setAttributeBuffer(index,0x1406,index*12,3,24)  # GL_FLOAT
+            self.buffer.release();self.pending=False;self.upload_count+=1
+        aspect=max(self.width(),1)/max(self.height(),1)
+        half=1.66/self.magnification
+        width=half*max(1,aspect);height=half*max(1,1/aspect)
+        projection=QMatrix4x4();projection.ortho(-width,width,-height,height,-15,15)
+        model=QMatrix4x4();model.translate(*self.offset,0.0)
+        model.rotate(self.incline,1,0,0);model.rotate(self.heading,0,0,1)
+        self.program.setUniformValue("view_projection",projection*model)
+        if self.mesh.size:
+            gl.glDrawArrays(0x0001,0,36)  # GL_LINES
+            gl.glDrawArrays(0x0004,36,len(self.mesh)-36)  # GL_TRIANGLES
+        self.program.release();self.vao.release();self.frame_count+=1
+
+    def mousePressEvent(self,event):
+        self.drag=(event.position(),event.button());self.setCursor(Qt.CursorShape.ClosedHandCursor);event.accept()
+
+    def mouseMoveEvent(self,event):
+        if self.drag is None:
+            return
+        point,button=self.drag
+        new=event.position();d=new-point
+        if button==Qt.MouseButton.LeftButton and not event.modifiers()&Qt.KeyboardModifier.ShiftModifier:
+            self.heading=(self.heading+d.x()*.45)%360
+            self.incline=max(-89.,min(89.,self.incline+d.y()*.45))
+        else:
+            unit=3.32/(max(1,min(self.width(),self.height()))*self.magnification)
+            self.offset[0]+=d.x()*unit;self.offset[1]-=d.y()*unit
+        self.drag=(new,button);self.update();event.accept()
+
+    def mouseReleaseEvent(self,event):
+        self.drag=None;self.unsetCursor();event.accept()
+
+    def mouseDoubleClickEvent(self,event):
+        self.reset();event.accept()
+
+    def wheelEvent(self,event):
+        self.magnification=np.clip(self.magnification*1.17**(event.angleDelta().y()/120),.18,25.)
+        self.update();event.accept()
+
+
+class SurfaceView(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.source=None
+        self.pitch=0
+        self.canvas=SurfaceCanvas()
+        self.legend=QLabel("等待有效高度数据")
+        toolbar=QHBoxLayout();toolbar.addWidget(self.legend);toolbar.addStretch()
+        toolbar.addWidget(QLabel("左键旋转 · 右键平移 · 滚轮缩放"))
+        reset=QPushButton("重置视角");reset.clicked.connect(self.canvas.reset);toolbar.addWidget(reset)
+        layout=QVBoxLayout(self);layout.addLayout(toolbar);layout.addWidget(self.canvas,1)
+
+    def set_data(self,height,pitch=0):
+        if self.source is height and self.pitch==pitch:
+            return
+        self.source=height;self.pitch=pitch
+        if height is None:
+            self.canvas.update_mesh(np.empty((0,6),np.float32));self.legend.setText("等待有效高度数据");return
+        mesh,caption=surface_geometry(height,pitch)
+        self.canvas.update_mesh(mesh);self.legend.setText(caption)

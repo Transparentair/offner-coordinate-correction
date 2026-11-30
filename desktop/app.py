@@ -18,10 +18,11 @@ from PySide6.QtWidgets import (QApplication,QCheckBox,QComboBox,QDoubleSpinBox,Q
 from analysis import Options, aperture, export_analysis, metrics, reconstruct
 from formats import read_measurement
 from tracing import Settings, export_result, import_result, prepare
+from surface_view import SurfaceView
 from views import MapView, Plot, corrected_image
 
 
-VERSION="2.0.0"
+VERSION="2.0.1"
 ROOT=Path(getattr(sys,"_MEIPASS",Path(__file__).resolve().parent.parent))
 
 
@@ -157,7 +158,7 @@ class MainWindow(QMainWindow):
         for i,(title,view) in enumerate(zip(("原始干涉图","当前面形","拟合面形","拟合残差"),(self.raw,self.processed,self.fitted,self.residual))):
             g.addWidget(card(title,view),i//2,i%2)
         tabs.addTab(map_page,"干涉图")
-        self.surface=Plot();tabs.addTab(self.surface,"三维")
+        self.surface=SurfaceView();tabs.addTab(self.surface,"三维")
         profile=QWidget();pl=QVBoxLayout(profile);self.profile_label=QLabel("点选原图或输入截线位置");pl.addWidget(self.profile_label)
         row=QHBoxLayout();self.profile_row=number(1,1,100000);self.profile_col=number(1,1,100000)
         row.addWidget(QLabel("相位窗口行"));row.addWidget(self.profile_row);row.addWidget(QLabel("列"));row.addWidget(self.profile_col)
@@ -205,7 +206,7 @@ class MainWindow(QMainWindow):
         for ck in self.noll.values():ck.setChecked(False)
         self.raw.set_data(data.height);self.trace_original.set_data(data.height)
         for view in (self.processed,self.fitted,self.residual,self.geometry,self.trace_corrected):view.set_data(None)
-        self.coeff.setRowCount(0);self.surface.plot(lambda f:None);self.radial.plot(lambda f:None);self.displacement.plot(lambda f:None)
+        self.coeff.setRowCount(0);self.surface.set_data(None);self.radial.plot(lambda f:None);self.displacement.plot(lambda f:None)
         self.orientation.setCurrentIndex(0);self.trace_status.setText(f"{valid:,} 个有效测量像素")
         self.intensity_frame.setMaximum(data.intensity.shape[0] if data.intensity is not None else 1)
         self.show_intensity();self.update_profile();self.show_metrics(data.height)
@@ -282,11 +283,7 @@ class MainWindow(QMainWindow):
     def update_analysis_detail(self,*_):
         if self.data is None:return
         if self.analysis_tabs.currentIndex()==1:
-            z=self.selected_surface(); h,w=z.shape;step=max(1,(max(z.shape)+139)//140)
-            def plot(figure):
-                ax=figure.add_subplot(projection="3d");x,y=np.meshgrid(np.arange(0,w,step),-np.arange(0,h,step))
-                ax.plot_surface(x,y,z[::step,::step],cmap="turbo",linewidth=0);ax.set_zlabel("nm")
-            self.surface.plot(plot)
+            self.surface.set_data(self.selected_surface(),self.pitch.value())
         if self.analysis_tabs.currentIndex()==2:self.update_profile()
 
     def show_metrics(self,z):
@@ -516,6 +513,9 @@ def main():
     if "--self-test" in sys.argv:
         from standalone_check import self_test
         return self_test(app,window,sys.argv[sys.argv.index("--self-test")+1:])
+    if "--surface-test" in sys.argv:
+        from standalone_check import surface_test
+        return surface_test(app,window,sys.argv[sys.argv.index("--surface-test")+1:])
     window.show()
     if len(sys.argv)>1 and Path(sys.argv[1]).suffix.lower() in (".dat",".xyz"):
         window.load(Path(sys.argv[1]))
