@@ -296,20 +296,50 @@ def import_result(data, path, mode, limit=.005, settings=None):
     return Correction(data,x,y,np.isfinite(x)&(not forward),ret_grid,center,radius,report,rays,cells,ref,base)
 
 
-def camera_grid(result, spacing, continuous=False):
-    if not np.isfinite(spacing) or spacing<=0:
+def camera_grid(result, spacing, continuous=False, *, camera_aligned=True, aggregate="nearest"):
+    if np.ndim(spacing)==0:
+        step=np.array([float(spacing),float(spacing)],dtype=float)
+    else:
+        step=np.asarray(spacing,dtype=float).ravel()
+        if step.size!=2:
+            raise ValueError("输出间距必须为正数或 (dx, dy) 二元组。")
+    if not np.isfinite(step).all() or np.any(step<=0):
         raise ValueError("输出间距必须为正数。")
-    source=result.points(); transform=result.camera_transform()
+    if aggregate not in ("nearest","weighted"):
+        raise ValueError("落格模式仅支持 nearest 或 weighted。")
+    source=result.points(); transform=result.camera_transform() if camera_aligned else np.eye(2)
     on_grid=source[:,:2]@transform
-    cells=midpoint_round(on_grid/spacing).astype(np.int64)
+    cells=midpoint_round(on_grid/step).astype(np.int64)
     lo=cells.min(axis=0); hi=cells.max(axis=0);w,h=np.maximum(hi-lo+1,2)
     if w*h>5_000_000 or max(w,h)>32767:
         raise ValueError("输出网格过大，请增大间距。")
-    index=(cells[:,1]-lo[1])*w+(cells[:,0]-lo[0]);d=np.linalg.norm(cells*spacing-on_grid,axis=1)
+    index=(cells[:,1]-lo[1])*w+(cells[:,0]-lo[0]);d=np.linalg.norm(cells*step-on_grid,axis=1)
     r,c=np.where(result.mask)
     order=np.lexsort((c*result.mask.shape[0]+r,d,index))
     first=np.r_[True,np.diff(index[order])!=0]; take=order[first]
-    z=np.full((h,w),np.nan);z.flat[index[take]]=source[take,2]
+    z=np.full((h,w),np.nan)
+    if aggregate=="weighted":
+        unique_idx,inv=np.unique(index,return_inverse=True)
+        exact=d==0
+        if exact.any():
+            exact_counts=np.bincount(inv,weights=exact.astype(float))
+            has_exact=exact_counts>0
+            exact_sums=np.bincount(inv,weights=np.where(exact,source[:,2],0.0))
+        else:
+            has_exact=np.zeros(len(unique_idx),dtype=bool)
+        safe_d=np.where(exact,1.0,d)
+        weights=np.where(exact,0.0,1.0/safe_d)
+        w_sum=np.bincount(inv,weights=weights)
+        z_sum=np.bincount(inv,weights=weights*source[:,2])
+        cell_z=np.empty(len(unique_idx),dtype=float)
+        if has_exact.any():
+            cell_z[has_exact]=exact_sums[has_exact]/exact_counts[has_exact]
+        non_exact=~has_exact
+        if non_exact.any():
+            cell_z[non_exact]=z_sum[non_exact]/w_sum[non_exact]
+        z.flat[unique_idx]=cell_z
+    else:
+        z.flat[index[take]]=source[take,2]
     filled=0
     if continuous:
         ar,ac=np.where(result.mask[:-1,:-1]&result.mask[1:,:-1]&result.mask[:-1,1:]&result.mask[1:,1:])
@@ -326,13 +356,14 @@ def camera_grid(result, spacing, continuous=False):
             if len(tri):
                 mesh=mtri.Triangulation(*on_grid.T,triangles=tri)
                 interp=mtri.LinearTriInterpolator(mesh,source[:,2])
-                er,ec=np.where(~np.isfinite(z)); values=interp((lo[0]+ec)*spacing,(lo[1]+er)*spacing)
+                er,ec=np.where(~np.isfinite(z)); values=interp((lo[0]+ec)*step[0],(lo[1]+er)*step[1])
                 v=~np.ma.getmaskarray(values); z[er[v],ec[v]]=values.data[v]; filled=int(v.sum())
     center=result.center@transform
-    corner=np.array([np.floor((center[0]-result.radius)/spacing),np.ceil((center[1]+result.radius)/spacing)])
-    origin=[int(lo[0]-corner[0]),int(corner[1]-hi[1])]
-    report=dict(grid_reference_mm=(corner*spacing).tolist(),grid_to_mirror_row_matrix=transform.T.tolist(),
-                grid_equation="GridXY = [grid_reference_mm[0]+col*stored_step_mm, grid_reference_mm[1]-row*stored_step_mm]",
+    corner=np.array([np.floor((center[0]-result.radius)/step[0]),np.ceil((center[1]+result.radius)/step[1])])
+    origin=[int(lo[0]-corner[0]),int(corner[1]-(lo[1]+h-1))]
+    report=dict(grid_reference_mm=(corner*step).tolist(),grid_to_mirror_row_matrix=transform.T.tolist(),
+                step_x_mm=float(step[0]),step_y_mm=float(step[1]),aggregate=aggregate,
+                grid_equation="GridXY = [grid_reference_mm[0]+col*step_x_mm, grid_reference_mm[1]-row*step_y_mm]",
                 sampling="continuous" if continuous else "original", preserved_cells=len(take),filled_cells=filled,
                 collisions=len(cells)-len(take),rounding_rms_mm=float(np.sqrt(np.mean(d[take]**2))),mapping=result.report)
     return np.flipud(z),origin,report

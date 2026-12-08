@@ -147,6 +147,7 @@ def reconstruct(data,opt,roi=None):
     return dict(maps=maps,pattern=mask,coeff=coeff,condition=float(cond),power_nm=float(power),
                 pupil=(cx,cy,rad),evaluation=chosen,unwrap=bool(unwrap),requested_remove=sorted(opt.remove),
                 actual_remove=sorted(requested),wavelength=opt.wavelength,pitch=opt.pitch,opd=opt.opd,
+                opd_factor=float(opt.opd_factor),
                 axis_x=(np.arange(mask.shape[1])-cx)*(opt.pitch or 1),axis_y=(cy-np.arange(mask.shape[0]))*(opt.pitch or 1),user_mask=roi)
 
 

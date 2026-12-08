@@ -1,5 +1,6 @@
 """ZYGO measurement formats and portable, verified grid exports."""
 from dataclasses import dataclass
+import hashlib
 from pathlib import Path
 import re
 import struct
@@ -26,6 +27,7 @@ class Measurement:
     wrapped: int = 0
     intensity: np.ndarray | None = None
     meta: dict | None = None
+    sha256: str | None = None
 
 
 def read_measurement(path, endian="auto"):
@@ -87,11 +89,13 @@ def read_dat(path, endian):
                        mask, (x,y), wavelength*1e9, scale, obliquity, spacing*1e3, wrapped, intensity,
                        dict(format=f"MetroPro {version}", header=header, resolution=RESOLUTIONS[tag],
                             numerical_aperture=na, magnification=magnification, intensity_origin=(ix,iy),
-                            intensity_endian=endian if ibytes else "absent"))
+                            intensity_endian=endian if ibytes else "absent"),
+                       sha256=hashlib.sha256(raw).hexdigest())
 
 
 def read_xyz(path):
-    text = path.read_text(encoding="utf-8-sig")
+    raw = path.read_bytes()
+    text = raw.decode("utf-8-sig")
     blocks = re.split(r"(?m)^\s*#\s*$", text)
     if len(blocks)!=3 or blocks[2].strip():
         raise ValueError("标准 XYZ 的数据分隔符不完整。")
@@ -119,7 +123,8 @@ def read_xyz(path):
         raise ValueError("XYZ 没有有效高度。")
     return Measurement(path,height,height/(wavelength*1e9*scale*obliquity)*(2*np.pi),mask,(x,y),
                        wavelength*1e9,scale,obliquity,pitch*1e3,
-                       meta=dict(format="ZYGO XYZ 1", numerical_aperture=na, magnification=mag))
+                       meta=dict(format="ZYGO XYZ 1", numerical_aperture=na, magnification=mag),
+                       sha256=hashlib.sha256(raw).hexdigest())
 
 
 def midpoint_round(values):
