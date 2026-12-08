@@ -11,18 +11,19 @@ import numpy as np
 from PySide6.QtCore import QObject, QRunnable, QSettings, Qt, QThreadPool, Signal
 from PySide6.QtGui import QDesktopServices, QImage, QPainter
 from PySide6.QtCore import QUrl
-from PySide6.QtWidgets import (QApplication,QCheckBox,QComboBox,QDoubleSpinBox,QFileDialog,QFormLayout,
+from PySide6.QtWidgets import (QApplication,QCheckBox,QComboBox,QDialog,QDialogButtonBox,QDoubleSpinBox,QFileDialog,QFormLayout,
     QGridLayout,QGroupBox,QHBoxLayout,QHeaderView,QLabel,QMainWindow,QMessageBox,QPushButton,
     QScrollArea,QSpinBox,QSplitter,QStatusBar,QTabWidget,QTableWidget,QTableWidgetItem,QVBoxLayout,QWidget)
 
 from analysis import Options, aperture, export_analysis, metrics, reconstruct
 from formats import read_measurement
+from grid_sag import export_corrected_sag, export_measurement_sag
 from tracing import Settings, export_result, import_result, prepare
 from surface_view import SurfaceView
 from views import MapView, Plot, corrected_image
 
 
-VERSION="2.0.1"
+VERSION="2.0.4"
 ROOT=Path(getattr(sys,"_MEIPASS",Path(__file__).resolve().parent.parent))
 
 
@@ -151,6 +152,7 @@ class MainWindow(QMainWindow):
         form.addRow(button("清除手绘掩膜",self.clear_roi));options.addTab(aperture_box,"口径 / 掩膜")
         self.info=QLabel();self.info.setWordWrap(True);side.addWidget(self.info)
         row=QHBoxLayout();row.addWidget(button("计算 / 更新",self.run_analysis,True));row.addWidget(button("导出分析",self.save_analysis));side.addLayout(row)
+        side.addWidget(button("导出 Zemax Grid Sag…",self.save_grid_sag))
         self.stats=QLabel("等待测量数据");self.stats.setWordWrap(True);side.addWidget(self.stats);side.addStretch()
         tabs=QTabWidget()
         map_page=QWidget();g=QGridLayout(map_page)
@@ -159,11 +161,15 @@ class MainWindow(QMainWindow):
             g.addWidget(card(title,view),i//2,i%2)
         tabs.addTab(map_page,"干涉图")
         self.surface=SurfaceView();tabs.addTab(self.surface,"三维")
-        profile=QWidget();pl=QVBoxLayout(profile);self.profile_label=QLabel("点选原图或输入截线位置");pl.addWidget(self.profile_label)
+        profile=QWidget();pl=QVBoxLayout(profile);self.profile_label=QLabel("点击干涉图中的位置，显示水平与垂直截线");pl.addWidget(self.profile_label)
         row=QHBoxLayout();self.profile_row=number(1,1,100000);self.profile_col=number(1,1,100000)
         row.addWidget(QLabel("相位窗口行"));row.addWidget(self.profile_row);row.addWidget(QLabel("列"));row.addWidget(self.profile_col)
-        pl.addLayout(row)
-        self.profile=Plot();pl.addWidget(self.profile,1);tabs.addTab(profile,"面形截线")
+        self.profile_mode=combo(("原始干涉图","raw"),("当前面形","shown"));row.addWidget(self.profile_mode);pl.addLayout(row)
+        split=QSplitter();self.profile_map=MapView();self.profile=Plot()
+        split.addWidget(self.profile_map);split.addWidget(self.profile);split.setSizes([460,540]);split.setStretchFactor(0,1);split.setStretchFactor(1,1)
+        pl.addWidget(split,1);tabs.addTab(profile,"面形截线")
+        self.profile_data=None;self.profile_map.selected.connect(self.raw_pick)
+        self.profile_mode.currentIndexChanged.connect(self.update_profile)
         for spin in (self.profile_row,self.profile_col):spin.valueChanged.connect(self.update_profile)
         geom=QWidget();gl=QVBoxLayout(geom);row=QHBoxLayout();self.noll={}
         for j,title in [(4,"离焦"),(5,"像散1"),(6,"像散2"),(7,"彗差1"),(8,"彗差2"),(11,"球差")]:
@@ -204,8 +210,10 @@ class MainWindow(QMainWindow):
         x,y,_=aperture(data.mask);self.pupil_x.setValue(x+data.origin[0]);self.pupil_y.setValue(y+data.origin[1])
         self.profile_row.setMaximum(h);self.profile_col.setMaximum(w);self.profile_row.setValue(h//2+1);self.profile_col.setValue(w//2+1)
         for ck in self.noll.values():ck.setChecked(False)
-        self.raw.set_data(data.height);self.trace_original.set_data(data.height)
-        for view in (self.processed,self.fitted,self.residual,self.geometry,self.trace_corrected):view.set_data(None)
+        axes=self.camera_axes()
+        self.raw.set_data(data.height,axes=axes);self.trace_original.set_data(data.height,axes=axes)
+        self.profile_data=None
+        for view in (self.processed,self.fitted,self.residual,self.geometry,self.trace_corrected,self.profile_map):view.set_data(None)
         self.coeff.setRowCount(0);self.surface.set_data(None);self.radial.plot(lambda f:None);self.displacement.plot(lambda f:None)
         self.orientation.setCurrentIndex(0);self.trace_status.setText(f"{valid:,} 个有效测量像素")
         self.intensity_frame.setMaximum(data.intensity.shape[0] if data.intensity is not None else 1)
@@ -215,7 +223,12 @@ class MainWindow(QMainWindow):
     def show_intensity(self):
         if self.data is None:return
         raw=self.data.intensity
-        self.intensity.set_data(None if raw is None else raw[self.intensity_frame.value()-1].astype(float),grayscale=True)
+        origin=(self.data.meta or {}).get('intensity_origin',(0,0))
+        self.intensity.set_data(None if raw is None else raw[self.intensity_frame.value()-1].astype(float),grayscale=True,
+                                axes=(*origin,1.,1.,'X / px','Y / px'),unit='counts')
+
+    def camera_axes(self):
+        return (*self.data.origin,1.,1.,'X / px','Y / px')
 
     def clear_roi(self):
         self.raw.cancel_roi()
@@ -242,8 +255,11 @@ class MainWindow(QMainWindow):
     def raw_pick(self,x,y):
         if self.data is None:return
         if 0<=x<self.data.height.shape[1] and 0<=y<self.data.height.shape[0]:
-            self.profile_row.setValue(int(y)+1);self.profile_col.setValue(int(x)+1)
-            self.raw.mark(int(x)+.5,int(y)+.5)
+            for control,index in [(self.profile_row,int(y)),(self.profile_col,int(x))]:
+                control.blockSignals(True);control.setValue(index+1);control.blockSignals(False)
+            if self.analysis_tabs.currentIndex()!=2:
+                self.analysis_tabs.setCurrentIndex(2)
+            else:self.update_profile()
 
     def run_analysis(self):
         if self.data is None:return
@@ -271,13 +287,15 @@ class MainWindow(QMainWindow):
     def update_analysis_views(self):
         if self.result is None:return
         z=self.selected_surface()
-        self.processed.set_data(z,reset=False);self.geometry.set_data(z,reset=False)
+        unit='mm' if self.result['pitch'] else 'px'
+        axes=(self.result['axis_x'][0],self.result['axis_y'][0],self.result['pitch'] or 1,-(self.result['pitch'] or 1),f'X / {unit}',f'Y / {unit}')
+        self.processed.set_data(z,reset=False,axes=axes);self.geometry.set_data(z,reset=False,axes=axes)
         residual=self.result["maps"]["拟合残差"]
         fitted=self.result["maps"]["拟合"]
         if self.shown.currentData()=="剔除后":fitted=fitted-self.result["maps"]["剔除差值"]
         if self.shown.currentData()=="剔除差值":fitted=z;residual=np.where(np.isfinite(z),0,np.nan)
         if self.shown.currentData()=="原始":fitted=fitted+self.result["maps"]["已去低阶"]
-        self.fitted.set_data(fitted,reset=False);self.residual.set_data(residual,reset=False)
+        self.fitted.set_data(fitted,reset=False,axes=axes);self.residual.set_data(residual,reset=False,axes=axes)
         self.show_metrics(z);self.update_analysis_detail()
 
     def update_analysis_detail(self,*_):
@@ -294,17 +312,25 @@ class MainWindow(QMainWindow):
                            f"有效跨度 {np.ptp(c)*p:.3f} × {np.ptp(r)*p:.3f} {'mm' if self.pitch.value() else 'px'}")
 
     def update_profile(self,*_):
-        if self.data is None:return
+        if self.data is None or self.analysis_tabs.currentIndex()!=2:return
         r,c=self.profile_row.value()-1,self.profile_col.value()-1
-        z=self.selected_surface();pitch=self.pitch.value() or 1
+        z=self.data.height if self.profile_mode.currentData()=='raw' else self.selected_surface()
+        pitch=self.pitch.value()
         if r>=z.shape[0] or c>=z.shape[1]:return
         self.profile_label.setText(f"原相机坐标 ({self.data.origin[0]+c}, {self.data.origin[1]+r}) px")
+        if self.profile_data is not z:
+            self.profile_map.set_data(z,reset=self.profile_data is None,axes=self.camera_axes());self.profile_data=z
+        self.profile_map.mark(c+.5,r+.5,cross=True)
         def plot(figure):
             h=figure.add_subplot(211);v=figure.add_subplot(212)
-            h.plot((np.arange(z.shape[1])-(z.shape[1]-1)/2)*pitch,z[r,:]);h.set_ylabel("Row (nm)")
-            v.plot(((z.shape[0]-1)/2-np.arange(z.shape[0]))*pitch,z[:,c]);v.set_ylabel("Column (nm)")
-            v.set_xlabel("mm" if self.pitch.value() else "px")
-        if hasattr(self,"analysis_tabs") and self.analysis_tabs.currentIndex()==2:self.profile.plot(plot)
+            if pitch>0:
+                x=(np.arange(z.shape[1])-(z.shape[1]-1)/2)*pitch
+                y=((z.shape[0]-1)/2-np.arange(z.shape[0]))*pitch
+            else:
+                x=np.arange(z.shape[1])+self.data.origin[0];y=np.arange(z.shape[0])+self.data.origin[1]
+            h.plot(x,z[r,:]);h.set(xlabel=f"X ({'mm' if pitch else 'px'})",ylabel="Z (nm)")
+            v.plot(y,z[:,c]);v.set(xlabel=f"Y ({'mm' if pitch else 'px'})",ylabel="Z (nm)")
+        self.profile.plot(plot)
 
     def save_analysis(self):
         if self.result is None:return
@@ -313,10 +339,54 @@ class MainWindow(QMainWindow):
             dest=new_path(folder,"wavefront_");data,result=self.data,self.result
             self.submit("正在导出面形分析…",lambda:export_analysis(dest,data,result),lambda _:self.statusBar().showMessage(str(dest)))
 
+    def save_grid_sag(self, corrected=False):
+        if self.data is None or self.busy:
+            return
+        data, result = self.data, self.correction
+        if corrected and (result is None or result.report['mode']=='preview'):
+            QMessageBox.information(self,'Zemax Grid Sag','请先导入全像素或正向映射网格的校正结果。')
+            return
+        dialog=QDialog(self);dialog.setWindowTitle('导出 Zemax Grid Sag')
+        form=QFormLayout(dialog)
+        note=QLabel('校正后导出使用主镜原坐标。' if corrected else '原始网格以数组几何中心为坐标基准，默认列向右为 +X、行向下为 −Y。')
+        note.setWordWrap(True);form.addRow(note)
+        step=number(self.trace_step.value() if corrected else self.pitch.value(),0,10000,9,.1)
+        gain=number(1,-1000,1000,8,.1)
+        form.addRow('物方采样间距 / mm',step);form.addRow('文件高度 → 矢高系数',gain)
+        hint=QLabel('已是表面矢高用 1；近法向反射 OPD 转面形可用 0.5。若 Zemax 局部 +Z 与测量正号相反，用负系数。')
+        hint.setWordWrap(True);form.addRow(hint)
+        if not corrected:
+            cx=number(0,-100000,100000,8);cy=number(0,-100000,100000,8)
+            flip_x=QCheckBox();flip_y=QCheckBox()
+            form.addRow('网格中心 X / mm',cx);form.addRow('网格中心 Y / mm',cy)
+            form.addRow('翻转 X',flip_x);form.addRow('翻转 Y',flip_y)
+        buttons=QDialogButtonBox(QDialogButtonBox.StandardButton.Ok|QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(dialog.accept);buttons.rejected.connect(dialog.reject);form.addRow(buttons)
+        if dialog.exec()!=QDialog.DialogCode.Accepted:
+            return
+        spacing, height_gain=step.value(),gain.value()
+        if spacing<=0 or height_gain==0:
+            QMessageBox.warning(self,'Zemax Grid Sag','物方采样间距必须为正，高度系数不能为零。');return
+        name=data.path.with_name(f"{data.path.stem}_{'mirror_' if corrected else ''}grid_sag.dat")
+        file,_=QFileDialog.getSaveFileName(self,'保存 Zemax 网格矢高',str(name),'Zemax Grid Sag (*.dat)')
+        if not file:
+            return
+        path=Path(file)
+        if not path.suffix:
+            path=path.with_suffix('.dat')
+        if corrected:
+            continuous=self.sampling.currentData()
+            run=lambda:export_corrected_sag(path,result,spacing,continuous,gain=height_gain)
+        else:
+            center=(cx.value(),cy.value());fx,fy=flip_x.isChecked(),flip_y.isChecked()
+            run=lambda:export_measurement_sag(path,data,spacing,center,gain=height_gain,flip_x=fx,flip_y=fy)
+        self.submit('正在生成 Zemax Grid Sag…',run,
+                    lambda sizes:self.statusBar().showMessage(f'{path} · {sizes[0]} × {sizes[1]} · {sizes[2]:,} 有效点'))
+
     def trace_page(self):
         side_widget=QWidget();side=QVBoxLayout(side_widget)
         row=QHBoxLayout();row.addWidget(button("生成追迹请求 TXT",self.prepare_trace,True));row.addWidget(button("导入 Zemax 结果",self.load_trace));side.addLayout(row)
-        row=QHBoxLayout();self.export_kind=combo(("完整包 / 报告","bundle"),("DAT","dat"),("标准 ZYGO XYZ","zygo"),("物理点表 XYZ","points"))
+        row=QHBoxLayout();self.export_kind=combo(("完整包 / 报告","bundle"),("DAT","dat"),("标准 ZYGO XYZ","zygo"),("物理点表 XYZ","points"),("Zemax Grid Sag","grid_sag"))
         row.addWidget(self.export_kind);row.addWidget(button("导出结果",self.save_trace));side.addLayout(row)
         controls=QTabWidget();side.addWidget(controls);self.trace_params={}
         basic=QWidget();form=QFormLayout(basic)
@@ -425,7 +495,8 @@ class MainWindow(QMainWindow):
         image,self.corrected_extent,self.pick_tree,self.view_matrix=view
         self.corrected_display=image
         self.pixels=np.column_stack(np.where(self.correction.mask))
-        self.trace_corrected.set_data(image,self.trace_original.range)
+        x,y,step=self.corrected_extent
+        self.trace_corrected.set_data(image,self.trace_original.range,axes=(x,y,step,-step,'X / mm','Y / mm'))
 
     def update_trace_plots(self):
         result=self.correction;base=result.baseline
@@ -479,6 +550,8 @@ class MainWindow(QMainWindow):
     def save_trace(self):
         if self.correction is None:return
         kind=self.export_kind.currentData()
+        if kind=="grid_sag":
+            return self.save_grid_sag(corrected=True)
         if kind=="bundle":
             folder=QFileDialog.getExistingDirectory(self,"选择完整包输出父目录")
             path=new_path(folder,"offner_") if folder else None

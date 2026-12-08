@@ -1,11 +1,12 @@
 """GPU-backed height surface. The mesh is rebuilt only when the data changes."""
 import numpy as np
 from matplotlib import colormaps
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QMatrix4x4, QSurfaceFormat
+from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtGui import QMatrix4x4, QPainter, QPen, QSurfaceFormat, QVector3D
 from PySide6.QtOpenGL import QOpenGLBuffer, QOpenGLShader, QOpenGLShaderProgram, QOpenGLVertexArrayObject
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
-from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QStackedLayout, QVBoxLayout, QWidget
+from plot_annotations import INK, PAPER, draw_colorbar, tick_text, tick_values
 
 
 VERTEX_SHADER="""#version 330 core
@@ -35,7 +36,7 @@ def surface_geometry(height, pitch, limit=230):
     sampled=height[np.ix_(r,c)]
     good=np.isfinite(sampled)
     if not good.any():
-        return np.empty((0,6),np.float32), "无有效高度"
+        return np.empty((0,6),np.float32),None
     finite=height[np.isfinite(height)]
     low,high=np.percentile(finite,[1,99])
     span=max(high-low,np.finfo(float).eps)
@@ -59,11 +60,14 @@ def surface_geometry(height, pitch, limit=230):
         lines.extend(((v,-1,-.96,*grey),(v,1,-.96,*grey),(-1,v,-.96,*grey),(1,v,-.96,*grey)))
     unit="mm" if pitch>0 else "px"
     scale=pitch if pitch>0 else 1
-    caption=f"X {(w-1)*scale:.3g} × Y {(h-1)*scale:.3g} {unit}  ·  高度色标 {low:.3g} 至 {high:.3g} nm"
-    return np.ascontiguousarray(np.vstack((lines,surface)),dtype=np.float32),caption
+    axis=dict(half=((w-1)/max(w-1,h-1,1),(h-1)/max(w-1,h-1,1)),
+              spans=((w-1)*scale,(h-1)*scale),height=(float(zmin),float(zmax)),color=(float(low),float(high)),unit=unit)
+    return np.ascontiguousarray(np.vstack((lines,surface)),dtype=np.float32),axis
 
 
 class SurfaceCanvas(QOpenGLWidget):
+    view_changed=Signal()
+
     def __init__(self):
         super().__init__()
         fmt=QSurfaceFormat();fmt.setVersion(3,3);fmt.setProfile(QSurfaceFormat.OpenGLContextProfile.CoreProfile)
@@ -74,12 +78,16 @@ class SurfaceCanvas(QOpenGLWidget):
         self.program=None;self.buffer=None;self.frame_count=0;self.upload_count=0
         self.heading=-35.;self.incline=36.;self.magnification=1.;self.offset=[0.,0.]
         self.pending=True;self.drag=None
+        self.axes=None
 
     def reset(self):
-        self.heading=-35.;self.incline=36.;self.magnification=1.;self.offset=[0.,0.];self.update()
+        self.heading=-35.;self.incline=36.;self.magnification=1.;self.offset=[0.,0.];self.redraw()
 
-    def update_mesh(self,mesh):
-        self.mesh=mesh;self.pending=True;self.update()
+    def update_mesh(self,mesh,axes=None):
+        self.mesh=mesh;self.axes=axes;self.pending=True;self.redraw()
+
+    def redraw(self):
+        self.update();self.view_changed.emit()
 
     def initializeGL(self):
         self.gl=self.context().functions();self.gl.initializeOpenGLFunctions()
@@ -101,7 +109,7 @@ class SurfaceCanvas(QOpenGLWidget):
         if self.program is None:
             return
         gl=self.gl
-        gl.glClearColor(.96,.975,.99,1.)
+        gl.glClearColor(.965,.973,.984,1.)
         gl.glEnable(0x0B71)  # GL_DEPTH_TEST
         gl.glClear(0x4000|0x0100)  # GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT
         self.vao.bind();self.program.bind()
@@ -111,17 +119,20 @@ class SurfaceCanvas(QOpenGLWidget):
                 self.program.enableAttributeArray(index)
                 self.program.setAttributeBuffer(index,0x1406,index*12,3,24)  # GL_FLOAT
             self.buffer.release();self.pending=False;self.upload_count+=1
-        aspect=max(self.width(),1)/max(self.height(),1)
-        half=1.66/self.magnification
-        width=half*max(1,aspect);height=half*max(1,1/aspect)
-        projection=QMatrix4x4();projection.ortho(-width,width,-height,height,-15,15)
-        model=QMatrix4x4();model.translate(*self.offset,0.0)
-        model.rotate(self.incline,1,0,0);model.rotate(self.heading,0,0,1)
-        self.program.setUniformValue("view_projection",projection*model)
+        self.program.setUniformValue("view_projection",self.view_matrix())
         if self.mesh.size:
             gl.glDrawArrays(0x0001,0,36)  # GL_LINES
             gl.glDrawArrays(0x0004,36,len(self.mesh)-36)  # GL_TRIANGLES
         self.program.release();self.vao.release();self.frame_count+=1
+
+    def view_matrix(self):
+        aspect=max(self.width(),1)/max(self.height(),1)
+        half=1.82/self.magnification
+        width=half*max(1,aspect);height=half*max(1,1/aspect)
+        projection=QMatrix4x4();projection.ortho(-width,width,-height,height,-15,15)
+        model=QMatrix4x4();model.translate(self.offset[0]-.075*width,self.offset[1],0.0)
+        model.rotate(-self.incline,1,0,0);model.rotate(self.heading,0,0,1)
+        return projection*model
 
     def mousePressEvent(self,event):
         self.drag=(event.position(),event.button());self.setCursor(Qt.CursorShape.ClosedHandCursor);event.accept()
@@ -135,9 +146,9 @@ class SurfaceCanvas(QOpenGLWidget):
             self.heading=(self.heading+d.x()*.45)%360
             self.incline=max(-89.,min(89.,self.incline+d.y()*.45))
         else:
-            unit=3.32/(max(1,min(self.width(),self.height()))*self.magnification)
+            unit=3.64/(max(1,min(self.width(),self.height()))*self.magnification)
             self.offset[0]+=d.x()*unit;self.offset[1]-=d.y()*unit
-        self.drag=(new,button);self.update();event.accept()
+        self.drag=(new,button);self.redraw();event.accept()
 
     def mouseReleaseEvent(self,event):
         self.drag=None;self.unsetCursor();event.accept()
@@ -147,7 +158,46 @@ class SurfaceCanvas(QOpenGLWidget):
 
     def wheelEvent(self,event):
         self.magnification=np.clip(self.magnification*1.17**(event.angleDelta().y()/120),.18,25.)
-        self.update();event.accept()
+        self.redraw();event.accept()
+
+
+class SurfaceAxes(QWidget):
+    """Paint labels above the OpenGL layer without intercepting mouse events."""
+    def __init__(self,canvas):
+        super().__init__()
+        self.canvas=canvas
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        canvas.view_changed.connect(self.update)
+
+    def paintEvent(self,event):
+        axes=self.canvas.axes;w,h=self.width(),self.height()
+        if axes is None or w<240 or h<180:return
+        matrix=self.canvas.view_matrix()
+        def screen(point):
+            p=matrix.map(QVector3D(*point))
+            return QPointF((p.x()+1)*w/2,(1-p.y())*h/2)
+        painter=QPainter(self);painter.setPen(QPen(INK,1))
+        sx,sy=axes['spans'];hx,hy=axes['half'];zlo,zhi=axes['height'];floor=-.96
+        specifications=[
+            (f"X / {axes['unit']}",-sx/2,sx/2,lambda t:(2*hx*t-hx,-hy,floor),QPointF(0,14)),
+            (f"Y / {axes['unit']}",-sy/2,sy/2,lambda t:(-hx,2*hy*t-hy,floor),QPointF(-13,5)),
+            ('Z / nm',zlo,zhi,lambda t:(-hx,-hy,.85*t-.425),QPointF(-15,0))]
+        for title,lo,hi,loc,offset in specifications:
+            if hi<=lo:continue
+            painter.drawLine(screen(loc(0)),screen(loc(1)))
+            for tick in tick_values(lo,hi,5):
+                point=screen(loc((tick-lo)/(hi-lo)))
+                painter.drawLine(point,point+offset*.3)
+                box=QRectF(point.x()+offset.x()-24,point.y()+offset.y()-7,48,14)
+                painter.drawText(box,Qt.AlignmentFlag.AlignHCenter,tick_text(tick))
+            tail=screen(loc(1));label_x=min(max(tail.x()+offset.x()-35,0),w-138)
+            label_y=min(max(tail.y()+offset.y()-21,0),h-19)
+            box=QRectF(label_x,label_y,70,16)
+            painter.drawText(box,Qt.AlignmentFlag.AlignHCenter,title)
+        painter.fillRect(QRectF(w-68,0,68,h),PAPER)
+        draw_colorbar(painter,QRectF(w-61,44,12,max(40,h-91)),axes['color'],'nm')
+        painter.end()
 
 
 class SurfaceView(QWidget):
@@ -160,7 +210,11 @@ class SurfaceView(QWidget):
         toolbar=QHBoxLayout();toolbar.addWidget(self.legend);toolbar.addStretch()
         toolbar.addWidget(QLabel("左键旋转 · 右键平移 · 滚轮缩放"))
         reset=QPushButton("重置视角");reset.clicked.connect(self.canvas.reset);toolbar.addWidget(reset)
-        layout=QVBoxLayout(self);layout.addLayout(toolbar);layout.addWidget(self.canvas,1)
+        panel=QWidget();layers=QStackedLayout(panel);layers.setContentsMargins(0,0,0,0)
+        layers.setStackingMode(QStackedLayout.StackingMode.StackAll)
+        layers.addWidget(self.canvas);self.overlay=SurfaceAxes(self.canvas);layers.addWidget(self.overlay)
+        layers.setCurrentWidget(self.overlay)
+        layout=QVBoxLayout(self);layout.addLayout(toolbar);layout.addWidget(panel,1)
 
     def set_data(self,height,pitch=0):
         if self.source is height and self.pitch==pitch:
@@ -168,5 +222,15 @@ class SurfaceView(QWidget):
         self.source=height;self.pitch=pitch
         if height is None:
             self.canvas.update_mesh(np.empty((0,6),np.float32));self.legend.setText("等待有效高度数据");return
-        mesh,caption=surface_geometry(height,pitch)
-        self.canvas.update_mesh(mesh);self.legend.setText(caption)
+        mesh,axes=surface_geometry(height,pitch)
+        self.canvas.update_mesh(mesh,axes)
+        if axes is None:
+            self.legend.setText("无有效高度")
+            return
+        height_span=axes['height'][1]-axes['height'][0]
+        lateral_span=max(axes['spans'])
+        if pitch>0 and height_span>0 and lateral_span>0:
+            exaggeration=.425*lateral_span/(height_span*1e-6)
+            self.legend.setText(f"Z 向视觉放大 ×{exaggeration:.3g}")
+        else:
+            self.legend.setText("Z 按有效高度范围归一化")

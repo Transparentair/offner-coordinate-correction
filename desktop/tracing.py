@@ -296,10 +296,10 @@ def import_result(data, path, mode, limit=.005, settings=None):
     return Correction(data,x,y,np.isfinite(x)&(not forward),ret_grid,center,radius,report,rays,cells,ref,base)
 
 
-def camera_grid(result, spacing, continuous=False):
+def camera_grid(result, spacing, continuous=False, *, camera_aligned=True):
     if not np.isfinite(spacing) or spacing<=0:
         raise ValueError("输出间距必须为正数。")
-    source=result.points(); transform=result.camera_transform()
+    source=result.points(); transform=result.camera_transform() if camera_aligned else np.eye(2)
     on_grid=source[:,:2]@transform
     cells=midpoint_round(on_grid/spacing).astype(np.int64)
     lo=cells.min(axis=0); hi=cells.max(axis=0);w,h=np.maximum(hi-lo+1,2)
